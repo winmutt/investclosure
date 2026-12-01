@@ -11,12 +11,15 @@ Two independent tests, in the order the product asks for them:
    federal and state holdings themselves (``USDA FOREST SERVICE``,
    ``US FOREST SERVICE``, ``USFS``, ``UNITED STATES OF AMERICA``,
    ``STATE OF NORTH CAROLINA``, ``GREAT SMOKY MTN NATI`` …), so adjacency
-   is measured against their polygons.  Only parcels over
-   ``MIN_PUBLIC_ACRES`` count, per the product rule.  The listing's own side
-   of that measurement is a parcel polygon **only when the roll offers one at
-   a plausible acreage** (within 40% of the listing, one parcel or an
-   ownership group); otherwise the pin is measured for triage but no GIS
-   adjacency is claimed — see :func:`resolve_subject_parcel`.
+   is measured against their polygons.  Only holdings over
+   ``MIN_PUBLIC_ACRES`` count, per the product rule — measured on the larger
+   of the acreage the county prints and the polygon's own area, because the
+   printed field lies in both directions (see
+   :func:`fetch_county_public_parcels`).  The listing's own side of that
+   measurement is a parcel polygon **only when the roll offers one at a
+   plausible acreage** (within 40% of the listing, one parcel or an ownership
+   group); otherwise the pin is measured for triage but no GIS adjacency is
+   claimed — see :func:`resolve_subject_parcel`.
 
 Why the distance is computed here instead of by the service: the layer's
 ``esriSpatialRelIndexIntersects`` / ``EnvelopeIntersects`` relations test
@@ -30,10 +33,10 @@ fine refinement on the winning parcel).
 
 Measured owner strings (2026-11-18, NC OneMap layer 1), including the typos
 the counties actually publish, are matched by :func:`classify_public_owner`.
-Coverage is not uniform: Buncombe, Clay and Transylvania publish no
-government parcel over 200 acres at all, and Macon/Graham publish one each,
-so a GIS "no" there means "no data", not "no forest" —
-:func:`coverage_note` reports that per county.
+Coverage is not uniform and :func:`coverage_note` says so per county: Clay
+publishes no parcel over 200 acres at all, and Transylvania publishes 28 of
+them with **no owner name**, so a GIS "no" in either county means *no data*,
+not *no forest*.
 """
 from __future__ import annotations
 
@@ -69,7 +72,16 @@ SUBJECT_POINTS_CAP = 4_000
 CELL_DEG = 0.003            # ~900 ft E/W, ~1,090 ft N/S at NC latitudes
 NEIGHBOUR_CELLS = 1         # 3x3 cells ≈ ±1,000 ft, far past the tolerance
 
-INDEX_VERSION = 1
+# A polygon this much smaller than the acreage printed on its record is a
+# FRAGMENT: the county copied a whole tract's acreage onto one of its pieces
+# (see ``PublicParcel.fragment``).  The acreage is still the holding's size,
+# but the report says which number is which.
+FRAGMENT_RATIO = 0.25
+
+# Index caches rebuilt when the fetch contract or acreage semantics change.
+# v2: ``gisacres`` alone cannot screen public land — Buncombe publishes 0.0 on
+# its 22,113-acre Pisgah polygons — so the polygon's own area joined the test.
+INDEX_VERSION = 2
 INDEX_MAX_AGE_S = 30 * 24 * 3600
 INDEX_DIR = os.path.join(os.path.dirname(__file__), "tmp", "forest_index")
 
@@ -98,6 +110,18 @@ PUBLIC_OWNER_SQL = (
 # Owner classification
 # ---------------------------------------------------------------------------
 
+# Corporate forms: private owners whose names contain a public-sounding word.
+# Measured in the 2026-11-22 owner audit of the >200-acre public index:
+# "JWJ OF CLAY COUNTY LLC" and "CLAY COUNTY CHAMBER OF COMMERCE INC" both
+# matched the county rule, and "PALMETTO AREA COUNCIL & BOY SCOUTS OF AMERICA"
+# matched "OF AMERICA".  Word-boundary matching on purpose: a substring test
+# would also reject the surname "HINCKLEY" for containing "INC".
+_PRIVATE_OWNER_RE = re.compile(
+    r"\b(?:LLC|L\.L\.C\.?|INC(?:ORPORATED)?|CORP(?:ORATION)?|COMPANY"
+    r"|CHAMBER|ASSOCIATION|PARTNERSHIP|ENTERPRISES?|HOLDINGS?"
+    r"|PROPERTIES|DEVELOPMENT|GOLF|SCOUTS?)\b")
+
+
 def classify_public_owner(owner: Optional[str],
                           county: Optional[str] = None) -> Optional[str]:
     """Kind of public ownership for an NC OneMap ``ownname``, or None.
@@ -115,6 +139,11 @@ def classify_public_owner(owner: Optional[str],
         return None
     # Tribal trust land is not public forest for this rule.
     if "EASTERN BAND" in u or "CHEROKEE INDIAN" in u:
+        return None
+    # Private owners whose names merely contain a public-sounding token —
+    # see _PRIVATE_OWNER_RE.  One bad owner string buys adjacency for
+    # whatever parcel sits next to it, so this veto runs before the tests.
+    if _PRIVATE_OWNER_RE.search(u):
         return None
     if any(t in u for t in ("FOREST SERVICE", "FOREST SVC", "USFS",
                             "NATIONAL FOREST", "US FOREST")):
@@ -433,11 +462,43 @@ class PublicParcel:
     county: str
     siteadd: Optional[str] = None
     rings: list[list[tuple[float, float]]] = field(default_factory=list)
+    #: The polygon's own area, measured (see :func:`polygon_area_acres`).
+    measured_acres: float = 0.0
+
+    def __post_init__(self) -> None:
+        if not self.measured_acres and self.rings:
+            self.measured_acres = polygon_area_acres(self.rings)
+
+    @property
+    def holding_acres(self) -> float:
+        """The holding's size — the larger of what the roll prints and what
+        the polygon covers.  Either one alone lies: Buncombe prints 0.0 for
+        22,000 acres of Pisgah, Cherokee prints one tract's 130,388 acres on a
+        30-foot sliver of that same tract."""
+        return max(float(self.acres or 0.0), float(self.measured_acres or 0.0))
+
+    @property
+    def fragment(self) -> bool:
+        """True when the polygon is far smaller than its printed acreage —
+        a piece of a larger holding, not the whole of it."""
+        stated = float(self.acres or 0.0)
+        return stated > 0 and float(self.measured_acres or 0.0) < \
+            stated * FRAGMENT_RATIO
+
+    def acres_label(self) -> str:
+        """How to write this holding's size in the report."""
+        if self.fragment:
+            return (f"{self.acres:,.0f} ac tract "
+                    f"({self.measured_acres:,.1f} ac polygon here)")
+        if (self.acres or 0) <= 0:
+            return f"{self.measured_acres:,.1f} ac"
+        return f"{self.acres:,.1f} ac"
 
     def as_dict(self) -> dict:
         return {"parno": self.parno, "owner": self.owner, "kind": self.kind,
                 "acres": self.acres, "county_fips": self.county_fips,
                 "county": self.county, "siteadd": self.siteadd,
+                "measured_acres": round(self.measured_acres, 3),
                 "rings": [[[round(x, 6), round(y, 6)] for x, y in r]
                           for r in self.rings]}
 
@@ -446,7 +507,8 @@ class PublicParcel:
         rings = [[(p[0], p[1]) for p in r] for r in d.get("rings") or []]
         return cls(d.get("parno"), d.get("owner") or "", d.get("kind") or "",
                    float(d.get("acres") or 0), d.get("county_fips") or "",
-                   d.get("county") or "", d.get("siteadd"), rings)
+                   d.get("county") or "", d.get("siteadd"), rings,
+                   float(d.get("measured_acres") or 0))
 
 
 class ForestIndex:
@@ -596,52 +658,103 @@ def save_cached_county(fips: str, parcels: list[PublicParcel]) -> None:
                        fips, exc)
 
 
+def _numeric(value) -> Optional[float]:
+    """A county's acreage field as a float (some rolls store it as text)."""
+    if isinstance(value, (int, float)):
+        return float(value)
+    try:
+        return float(str(value).strip())
+    except (TypeError, ValueError):
+        return None
+
+
 def fetch_county_public_parcels(fips: str, county: str,
                                 min_acres: float = MIN_PUBLIC_ACRES,
-                                timeout: int = 120) -> list[PublicParcel]:
-    """Every public parcel over *min_acres* in one county, with geometry."""
+                                timeout: int = 180,
+                                page_size: int = 2_000) -> list[PublicParcel]:
+    """Every public holding over *min_acres* in one county, with geometry.
+
+    **The acreage screen cannot be a SQL predicate on** ``gisacres``.
+    Buncombe publishes ``gisacres = 0.0`` on its Forest Service polygons —
+    including 22,113-acre tracts of Pisgah — so ``gisacres > 200`` answered
+    nothing for that county and the report said "Buncombe publishes no public
+    land over 200 acres": an artefact of the query, not a fact about the
+    county.  Every public-owned record is therefore fetched and judged on the
+    larger of its printed acreage and its own polygon area.
+    """
     from .nc_gis_lookup import _nc1map_query
 
-    where = (f"cntyfips='{fips}' AND gisacres > {min_acres:.0f} "
-             f"AND ({PUBLIC_OWNER_SQL})")
-    feats = _nc1map_query({
-        "where": where,
-        "outFields": "parno,cntyname,cntyfips,ownname,gisacres,siteadd",
-        "returnGeometry": "true",
-        "outSR": "4326",
-        "orderByFields": "gisacres DESC",
-        "resultRecordCount": "1000",
-        "f": "json",
-    }, timeout=timeout)
+    where = f"cntyfips='{fips}' AND ({PUBLIC_OWNER_SQL})"
     out: list[PublicParcel] = []
     seen: set[str] = set()
-    for feat in feats or []:
-        a = {k.lower(): v for k, v in (feat.get("attributes") or {}).items()}
-        kind = classify_public_owner(a.get("ownname"), county)
-        if not kind:
-            continue
-        acres = a.get("gisacres")
-        if not isinstance(acres, (int, float)) or acres <= min_acres:
-            continue
-        geom = feat.get("geometry") or {}
-        rings = [[(float(p[0]), float(p[1])) for p in r]
-                 for r in (geom.get("rings") or []) if len(r) >= 4]
-        if not rings:
-            continue
-        parno = (a.get("parno") or "").strip() or None
-        # Dedupe on identity INCLUDING geometry: Cherokee publishes 104
-        # public records under only 8 distinct parcel numbers (one PIN split
-        # into many huge USFS blocks), so keying on parno alone collapsed
-        # the county's entire national forest to a single polygon.
-        key = (f"{parno or ''}|{a.get('ownname')}|{acres}|"
-               f"{rings[0][0][0]:.6f},{rings[0][0][1]:.6f}")
-        if key in seen:
-            continue
-        seen.add(key)
-        out.append(PublicParcel(
-            parno=parno, owner=str(a.get("ownname") or "").strip(),
-            kind=kind, acres=float(acres), county_fips=fips,
-            county=county, siteadd=a.get("siteadd"), rings=rings))
+    too_small = 0
+    offset = 0
+    while True:
+        feats = _nc1map_query({
+            "where": where,
+            "outFields": ("parno,cntyname,cntyfips,ownname,gisacres,"
+                          "recareano,siteadd"),
+            "returnGeometry": "true",
+            "outSR": "4326",
+            "orderByFields": "parno ASC",
+            "resultOffset": str(offset),
+            "resultRecordCount": str(page_size),
+            "f": "json",
+        }, timeout=timeout)
+        if feats is None:
+            logger.warning("Public-parcel query failed for %s (%s) offset %d",
+                           county, fips, offset)
+            break
+        before = len(out)
+        for feat in feats:
+            a = {k.lower(): v
+                 for k, v in (feat.get("attributes") or {}).items()}
+            kind = classify_public_owner(a.get("ownname"), county)
+            if not kind:
+                continue
+            geom = feat.get("geometry") or {}
+            rings = [[(float(p[0]), float(p[1])) for p in r]
+                     for r in (geom.get("rings") or []) if len(r) >= 4]
+            if not rings:
+                continue
+            stated = _numeric(a.get("gisacres")) or _numeric(a.get("recareano"))
+            parcel = PublicParcel(
+                parno=(a.get("parno") or "").strip() or None,
+                owner=str(a.get("ownname") or "").strip(),
+                kind=kind, acres=stated or 0.0, county_fips=fips,
+                county=county, siteadd=a.get("siteadd"), rings=rings)
+            if parcel.holding_acres <= min_acres:
+                too_small += 1
+                continue
+            # Dedupe on identity INCLUDING geometry: Cherokee publishes 104
+            # public records under only 8 distinct parcel numbers (one PIN
+            # split into many huge USFS blocks), so keying on parno alone
+            # collapsed the county's entire national forest to a polygon.
+            key = (f"{parcel.parno or ''}|{parcel.owner}|{parcel.acres}|"
+                   f"{rings[0][0][0]:.6f},{rings[0][0][1]:.6f}")
+            if key in seen:
+                continue
+            seen.add(key)
+            out.append(parcel)
+        if len(feats) < page_size:
+            break
+        if len(out) == before:
+            # A page that adds nothing new: the service is not honouring
+            # resultOffset, or every record on it is a duplicate.  Repeating
+            # the same request forever would be worse than under-screening.
+            logger.warning("Public-parcel fetch for %s stopped at offset %d: "
+                           "the page added nothing new", county, offset)
+            break
+        offset += page_size
+        if offset > 20_000:
+            logger.warning("Public-parcel fetch for %s stopped at 20,000 "
+                           "records — the county may be under-screened",
+                           county)
+            break
+    fragments = sum(1 for p in out if p.fragment)
+    logger.info("Public-parcel fetch %s: %d holding(s) >%.0f ac "
+                "(%d printed-acreage fragments, %d public records too small)",
+                county, len(out), min_acres, fragments, too_small)
     return out
 
 
@@ -666,11 +779,18 @@ def build_index(counties: Optional[dict[str, str]] = None,
             time.sleep(0.6)
         index.extend(parcels)
         coverage[fips] = {"county": county, "parcels": len(parcels),
-                          "largest_acres": round(max((p.acres for p in
+                          "largest_acres": round(max((p.holding_acres for p in
                                                       parcels), default=0), 1),
+                          "fragments": sum(1 for p in parcels if p.fragment),
                           "cached": cached}
-        logger.info("Forest index %s: %d public parcel(s) >%.0f ac",
-                    county, len(parcels), min_acres)
+        if not parcels:
+            # Why is the county empty? Big tracts with a BLANK owner name are
+            # the difference between "no public forest" and "no owner name" —
+            # one cheap count query says which.
+            coverage[fips]["unnamed_large"] = unnamed_large_tracts(fips)
+        logger.info("Forest index %s: %d public holding(s) >%.0f ac%s",
+                    county, len(parcels), min_acres,
+                    " (cached)" if cached else "")
     return index, coverage
 
 
@@ -678,7 +798,8 @@ def build_index(counties: Optional[dict[str, str]] = None,
 # Subject parcel resolution
 # ---------------------------------------------------------------------------
 
-PARCEL_FIELDS = "parno,altparno,cntyname,cntyfips,ownname,gisacres,siteadd"
+PARCEL_FIELDS = ("parno,altparno,cntyname,cntyfips,ownname,gisacres,"
+                 "recareano,siteadd")
 
 
 def _parcel_from_feat(feat: dict, county: Optional[str] = None
@@ -689,19 +810,55 @@ def _parcel_from_feat(feat: dict, county: Optional[str] = None
              for r in (geom.get("rings") or []) if len(r) >= 4]
     if not rings:
         return None
+    # Buncombe publishes ``gisacres = 0.0`` on EVERY parcel and keeps the
+    # acreage in ``recareano``, so a zero must not be read as "this lot has no
+    # acreage" — that would disable the acreage guard for the county's whole
+    # inventory (the guard treats an unknown acreage as "skip").
+    acres = _numeric(a.get("gisacres")) or _numeric(a.get("recareano"))
     return {"parno": (a.get("parno") or "").strip() or None,
             "owner": (a.get("ownname") or "").strip() or None,
-            "acres": a.get("gisacres"), "siteadd": a.get("siteadd"),
+            "acres": acres, "siteadd": a.get("siteadd"),
             "county": a.get("cntyname") or county,
+            "measured_acres": polygon_area_acres(rings),
             "rings": rings}
+
+
+def polygon_area_acres(rings: list[list[tuple[float, float]]]) -> float:
+    """Area of a ring set in acres (shoelace, signed so holes cancel).
+
+    Distances are planar at the rings' mean latitude — the same approximation
+    the gap measurement uses, good to well under 1% at county scale.  A
+    county's acreage field is not usable for this: Buncombe publishes 0.0 on
+    every parcel and Cherokee copies a 130,000-acre tract total onto polygons
+    that are a few hundred feet across, so the geometry has to speak for
+    itself.
+    """
+    pts = [p for ring in rings for p in ring]
+    if len(pts) < 3:
+        return 0.0
+    lat = sum(p[1] for p in pts) / len(pts)
+    kx = 1.0 / max(math.cos(math.radians(lat)), 1e-6)
+    total = 0.0
+    for ring in rings:
+        for (x1, y1), (x2, y2) in zip(ring, ring[1:]):
+            total += (x2 * kx - x1 * kx) * (y2 + y1)
+    return abs(total) / 2.0 * FOOT_PER_DEG_LAT ** 2 / 43_560.0
 
 
 def _acreage_close(hit: Optional[dict], expected: Optional[float],
                    tolerance: float = 0.4) -> bool:
-    """Is the resolved parcel's acreage plausible for the listing?"""
+    """Is the resolved parcel's acreage plausible for the listing?
+
+    The printed acreage wins when the county publishes one; where it does not
+    (Buncombe's ``gisacres`` is 0.0 on every parcel and ``recareano`` is empty
+    for some) the polygon's own measured area is used, so the guard cannot be
+    switched off by a county that publishes no acreage at all.
+    """
     if not hit or expected is None:
         return bool(hit)
     got = hit.get("acres")
+    if not isinstance(got, (int, float)) or got <= 0:
+        got = hit.get("measured_acres")
     if not isinstance(got, (int, float)) or got <= 0:
         return True
     return abs(float(got) - expected) <= max(expected * tolerance, 0.5)
@@ -714,6 +871,22 @@ POLYGON_METHODS = frozenset({"parcel", "address", "point", "point-near",
                              "parcel-group"})
 
 
+def subject_is_public(subject: Optional[dict],
+                      county: Optional[str] = None) -> bool:
+    """Is the resolved "subject" parcel itself a government holding?
+
+    A Zillow listing is private land, so a subject whose ``ownname`` reads
+    ``USFS`` / ``STATE OF …`` / ``COUNTY OF …`` is not the listing: the pin
+    landed on the forest next door.  Live case — a 24.69 ac listing on Hwy
+    19/74 matched the 25.47 ac **USFS** parcel beside it, and was then found
+    "adjacent" to USFS land by measuring forest against forest.
+    """
+    if not subject:
+        return False
+    return classify_public_owner(subject.get("owner"),
+                                 county or subject.get("county")) is not None
+
+
 def subject_is_plausible(subject: Optional[dict],
                          expected_acres: Optional[float]) -> bool:
     """Does a resolved subject cover a plausible acreage for the listing?
@@ -722,13 +895,16 @@ def subject_is_plausible(subject: Optional[dict],
     that could belong to a neighbour.  A polygon grossly the wrong size is a
     neighbour's lot (or the parent parcel a new lot was carved from), and
     judging adjacency against it would credit the listing with somebody
-    else's forest line.
+    else's forest line.  A **government-owned** polygon is not the listing
+    either (see :func:`subject_is_public`).
     """
     if not subject:
         return False
     if subject.get("method") == "point-only":
         return True
     if subject.get("method") not in POLYGON_METHODS:
+        return False
+    if subject_is_public(subject):
         return False
     return _acreage_close(subject, expected_acres)
 
@@ -745,11 +921,12 @@ def resolve_subject_parcel(lat: Optional[float], lon: Optional[float],
     ownership group at the address (a tract split across several tax parcels)
     → a single address match.
 
-    **Every accepted polygon must be acreage-plausible for the listing.**
+    **An accepted polygon must be privately held and acreage-plausible.**
     The roll cheerfully returns a neighbour's lot when the address is vague
     or the Zillow pin drifts (live QA: a 10.66 ac listing bound to a 4.53 ac
-    parcel, a 2.0 ac listing to the 214,157 ac Great Smoky polygon), and a
-    wrong polygon attributes a neighbour's forest line to this listing.  When
+    parcel, a 2.0 ac listing to the 214,157 ac Great Smoky polygon, a 24.69 ac
+    listing to the 25.47 ac USFS parcel next door), and a wrong polygon
+    attributes a neighbour's forest line to this listing.  When
     nothing is plausible the pin is measured alone and the rejected polygons
     are recorded (``acreage_mismatch``) — a verdict then rests on a point,
     never on somebody else's boundary.
@@ -767,12 +944,37 @@ def resolve_subject_parcel(lat: Optional[float], lon: Optional[float],
     rejected: list[dict] = []
 
     def close(hit: Optional[dict]) -> bool:
-        """Acreage-plausible?  Rejections are kept for the checkpoint."""
+        """A privately held parcel of a plausible acreage, in this county?
+
+        Rejections are kept for the checkpoint: the report should say what was
+        refused, not just that nothing matched.
+        """
         if hit is None:
+            return False
+        if subject_is_public(hit, county):
+            rejected.append({"parno": hit.get("parno"),
+                             "acres": hit.get("acres"),
+                             "owner": hit.get("owner"),
+                             "method": hit.get("method"),
+                             "reason": "government-owned parcel"})
+            return False
+        # PINs are only unique WITHIN a county, and `by_pin` queries the
+        # statewide service, so a match must be checked against the county the
+        # listing is actually in — otherwise a same-numbered lot 200 miles
+        # away becomes the listing's own polygon.
+        got_county = (hit.get("county") or "").strip()
+        if county and got_county and got_county.lower() != \
+                str(county).strip().lower():
+            rejected.append({"parno": hit.get("parno"),
+                             "acres": hit.get("acres"),
+                             "owner": hit.get("owner"),
+                             "method": hit.get("method"),
+                             "reason": f"parcel is in {got_county}"})
             return False
         if _acreage_close(hit, expected):
             return True
         rejected.append({"parno": hit.get("parno"), "acres": hit.get("acres"),
+                         "owner": hit.get("owner"),
                          "method": hit.get("method"),
                          "expected_acres": expected})
         return False
@@ -810,8 +1012,22 @@ def resolve_subject_parcel(lat: Optional[float], lon: Optional[float],
         hits = [p for p in (_parcel_from_feat(f, county) for f in feats or [])
                 if p]
         inside = [p for p in hits if point_in_rings(lon, lat, p["rings"])]
-        pick = (max(inside, key=lambda p: p.get("acres") or 0) if inside
-                else None)
+
+        def _rank(p: dict) -> tuple:
+            """Private first, then the acreage nearest the listing's.
+
+            A pin can sit inside OVERLAPPING records — a road right-of-way or
+            the forest drawn over the lot — and the largest acreage is not
+            then the best answer (live: a 24.69 ac listing whose pin fell in
+            the 25.47 ac USFS parcel beside it).
+            """
+            if expected is None:
+                return (subject_is_public(p, county), -(p.get("acres") or 0))
+            return (subject_is_public(p, county),
+                    abs((p.get("acres") or 0) - expected))
+
+        inside.sort(key=_rank)
+        pick = inside[0] if inside else None
         if pick:
             pick["method"] = "point"
             return pick
@@ -822,14 +1038,10 @@ def resolve_subject_parcel(lat: Optional[float], lon: Optional[float],
             # forest line would be reported as this listing's.
             if expected is None:
                 return None
-            hits.sort(key=lambda p: abs((p.get("acres") or 0) - expected))
-            if _acreage_close(hits[0], expected):
-                hits[0]["method"] = "point-near"
+            hits.sort(key=_rank)
+            hits[0]["method"] = "point-near"
+            if close(hits[0]):
                 return hits[0]
-            rejected.append({"parno": hits[0].get("parno"),
-                             "acres": hits[0].get("acres"),
-                             "method": "point-near",
-                             "expected_acres": expected})
             return None
         return None
 
@@ -907,18 +1119,52 @@ NC_COUNTY_FIPS_BY_NAME = {
 # Public-land coverage note
 # ---------------------------------------------------------------------------
 
+def unnamed_large_tracts(fips: str, min_acres: float = MIN_PUBLIC_ACRES,
+                         timeout: int = 90) -> int:
+    """Records over *min_acres* whose ``ownname`` the county left blank.
+
+    Transylvania publishes 28 of them — including 21,600- and 20,923-acre
+    tracts that sit exactly where the Pisgah and state lands are.  A blank
+    owner cannot be classified as public, so the GIS test is blind there; the
+    report must say "the county publishes no owner name" rather than imply the
+    county holds no public forest.
+    """
+    from .nc_gis_lookup import _nc1map_query
+
+    feats = _nc1map_query({
+        "where": (f"cntyfips='{fips}' AND gisacres > {min_acres:.0f} "
+                  "AND (ownname IS NULL OR ownname = '')"),
+        "outFields": "parno,gisacres",
+        "resultRecordCount": "500", "f": "json",
+    }, timeout=timeout)
+    return len(feats or [])
+
+
 def coverage_note(coverage: dict[str, dict], min_parcels: int = 1,
                   sparse_below: int = 3) -> list[str]:
     """Markdown lines stating where the GIS test lacks public-parcel data."""
     lines: list[str] = []
+    unnamed = {v["county"]: v.get("unnamed_large") or 0
+               for v in coverage.values() if v.get("unnamed_large")}
     empty = [v["county"] for v in coverage.values()
              if v["parcels"] < min_parcels]
     if empty:
-        lines.append(
-            "**GIS coverage gap** — these counties publish no government-"
-            "owned parcel over 200 acres in NC OneMap, so a GIS \"no\" there "
-            "means *no data*, not *no forest*: " + ", ".join(sorted(empty))
-            + ".")
+        blind = sorted(c for c in empty if unnamed.get(c))
+        quiet = sorted(c for c in empty if not unnamed.get(c))
+        if blind:
+            lines.append(
+                "**GIS coverage gap** — these counties publish land over 200 "
+                "acres with **no owner name** ("
+                + ", ".join(f"{c} ({unnamed[c]} record(s))" for c in blind)
+                + "), so it cannot be identified as public land in the roll: "
+                "a GIS \"no\" there means *no data*, not *no forest*.")
+        if quiet:
+            lines.append(
+                "**No public parcel published** — these counties hold no "
+                "government-owned parcel over 200 acres in NC OneMap at all "
+                "(named or unnamed): " + ", ".join(quiet) + ". A GIS \"no\" "
+                "there means the roll says so, which for a national-forest "
+                "county is itself unlikely.")
     sparse = [f"{v['county']} ({v['parcels']})" for v in coverage.values()
               if min_parcels <= v["parcels"] < sparse_below]
     if sparse:

@@ -354,20 +354,30 @@ acres, ≤ $300,000**, measure ground at each listing's **resolved parcel
 centroid** (USGS 3DEP), and keep listings adjacent to public land over **200
 acres** — listing-description evidence first, GIS neighbour test second.
 
-- **A subject polygon must be acreage-plausible or it is not used.** The
-  address and pin paths happily return a neighbour's lot (live QA: a 10.66 ac
-  listing bound to a 4.53 ac parcel; a 2.0 ac listing to the 214,157 ac Great
-  Smoky polygon; a 3.02 ac new lot to the 813 ac parent parcel it was carved
-  from). `resolve_subject_parcel()` accepts a polygon only when its `gisacres`
-  is within **40%** of the listing's acreage (unknown acreage skips the gate),
-  tries the ownership group first when a tract spans several tax parcels
+- **A subject polygon must be privately held, in the listing's own county, at
+  a plausible acreage or it is not used.** The address and pin paths happily
+  return a neighbour's lot (live QA: a 10.66 ac listing bound to a 4.53 ac
+  parcel; a 2.0 ac listing to the 214,157 ac Great Smoky polygon; a 3.02 ac
+  new lot to the 813 ac parent parcel it was carved from).
+  `resolve_subject_parcel()` accepts a polygon only when
+  - its acreage is within **40%** of the listing's — read from `gisacres`,
+    then `recareano` (Buncombe prints `0.0` on **every** parcel), then the
+    polygon's own measured area, so a county that publishes no acreage cannot
+    switch the guard off;
+  - its `ownname` is **not a government holding** — a 24.69 ac listing whose
+    pin fell in the 25.47 ac **USFS** parcel next door was "adjacent to USFS"
+    by measuring forest against forest;
+  - its `cntyname` is the county being asked: PINs are unique only **within**
+    a county and `by_pin` queries the statewide service.
+  It tries the ownership group first when a tract spans several tax parcels
   (`search_owner_parcels_in_nc1map`, **±12%** on the group total, geometry
-  required for every parcel or the merge is abandoned), and otherwise falls
-  back to **`point-only`**: the Zillow pin is measured, the rejected polygons
-  are recorded in `acreage_mismatch`, and **no GIS adjacency is claimed** —
-  the row appears under “Pin-only proximity”, never in the count.  A wrong
-  polygon can therefore never credit a listing with a neighbour's forest line,
-  and a pin (a geocode, not a boundary) can never create a claim either.
+  required for every parcel or the merge is abandoned), prefers a **private**
+  polygon among overlapping records at the pin, and otherwise falls back to
+  **`point-only`**: the Zillow pin's distance is recorded, the rejected
+  polygons are recorded in `acreage_mismatch` with the reason, and **no GIS
+  adjacency is claimed** — the row appears under “Pin-only proximity”, never
+  in the count. So neither a wrong polygon nor a pin (a geocode, not a
+  boundary) can create a claim.
 - **Owner strings measured in NC OneMap** (`ownname`, layer 1): `USDA FOREST
   SERVICE`, `US FOREST SERVICE`, `USFS`, `UNITED STATES OF AMERICA` / `THE
   UNITED STATES OF AMERICA` / `UNITED STATES OF AMERICIA` (typo in the rolls),
@@ -379,20 +389,43 @@ acres** — listing-description evidence first, GIS neighbour test second.
   214,157-acre Great Smoky polygon "intersects" most parcels in Jackson
   County; strict Intersects is topologically honest but misses forest edges
   where the county roll leaves slivers.  The report therefore computes the
-  polygon-to-polygon gap itself: each county's public parcels are fetched once
-  with geometry (cached in `scraper/tmp/forest_index/`, 15 counties / 258
-  parcels / ~267k boundary points in ~50 s), boundary points are bucketed into
-  0.003° cells, and the subject-vs-public gap is measured in feet and refined
-  to a 10 ft sample on the winning parcel.  Calibration: **64/64 topological
-  neighbours measured 0–5 ft**, random private parcels **median 1,195 ft**
-  (min 506), so the 150 ft tolerance sits far inside both distributions.
-- **Coverage is not uniform and the report says so.** Buncombe, Clay and
-  Transylvania publish **no** government parcel over 200 acres; Macon and
-  Graham publish one.  A GIS "no" there means *no data*, not *no forest*.
+  polygon-to-polygon gap itself: each county's public holdings are fetched once
+  with geometry (cached in `scraper/tmp/forest_index/`, `INDEX_VERSION` keys
+  the cache format — bump it when the fetch contract changes), boundary points
+  are bucketed into 0.003° cells, and the subject-vs-public gap is measured in
+  feet and refined to a 10 ft sample on the winning parcel.  Calibration:
+  **64/64 topological neighbours measured 0–5 ft**, random private parcels
+  **median 1,195 ft** (min 506), so the 150 ft tolerance sits far inside both
+  distributions.
+- **The ">200 acres" screen cannot be `WHERE gisacres > 200`.** The printed
+  acreage lies in **both** directions, measured 2026-12-01: Buncombe publishes
+  `gisacres = 0.0` on its Forest Service polygons — including 22,113-acre
+  tracts of Pisgah — so the predicate answered *nothing* for the county and the
+  report claimed Buncombe held no public land over 200 acres; Cherokee copies
+  one **130,388-acre tract total** onto 93 polygons, several only a few hundred
+  feet across. `fetch_county_public_parcels()` now pages through every
+  public-owned record (`resultOffset`, `maxRecordCount` 5,000) and keeps a
+  holding on `max(printed acreage, polygon area)`; `PublicParcel.fragment`
+  marks the copied-tract records and the report prints
+  `130,389 ac tract (0.0 ac polygon here)` rather than a number no survey
+  would confirm. Index after the fix: **321 holdings** (was 257), Buncombe 0 →
+  18.
+- **Coverage is not uniform, and the reason differs by county — the report
+  says which.** `coverage_note()` splits the empty counties: **Clay** publishes
+  no parcel over 200 acres at all (named or unnamed), while **Transylvania**
+  publishes 28 of them with **`ownname` blank** (21,600- and 20,923-acre
+  tracts sitting exactly where the Pisgah and state land is) — those cannot be
+  identified as public from the roll, so a GIS "no" there is *no owner name*,
+  not *no forest*. `unnamed_large_tracts()` supplies that distinction with one
+  cheap count query per empty county.
 - **Cherokee publishes 104 public records under only 8 distinct `parno`
   values** (one USFS tract split into many blocks), so dedupe keys include
   geometry — keying on `parno` collapsed the county's entire national forest
   into a single polygon.  Swain's public parcels carry **no `parno` at all**.
+  It also means a PIN lookup cannot re-identify a public polygon:
+  `scraper/tmp/verify_adjacency.py` matches the cached polygons by geometry
+  instead, and re-measures the gap with a plain vertex double loop (no grid,
+  no refinement) to confirm what the report prints.
 - **Description screening is sentence-scoped**: a forest name must share its
   sentence with adjacency wording ("borders", "adjoins", "abuts", "inholding",
   "bounded by"); distance marketing ("10 minutes from Pisgah"), denials and

@@ -58,6 +58,13 @@ class TestClassifyPublicOwner:
         assert fa.classify_public_owner("SMITH, JOHN") is None
         assert fa.classify_public_owner(None) is None
 
+    def test_a_scout_camp_is_not_the_united_states(self):
+        # Live index audit (2026-11-22): this 251 ac Polk County parcel
+        # matched "OF AMERICA" and became a "federal" neighbour, handing a
+        # listing adjacency to a private nonprofit's camp.
+        assert fa.classify_public_owner(
+            "PALMETTO AREA COUNCIL & BOY SCOUTS OF AMERICA", "Polk") is None
+
 
 # ---------------------------------------------------------------------------
 # Description evidence
@@ -248,10 +255,11 @@ class TestGeometry:
 # Index build filters (network mocked)
 # ---------------------------------------------------------------------------
 
-def _feature(parno, owner, acres, x, y, size=0.001):
+def _feature(parno, owner, acres, x, y, size=0.001, county="Jackson",
+             fips="099", recareano=None):
     return {"attributes": {"parno": parno, "ownname": owner,
-                           "gisacres": acres, "cntyname": "Jackson",
-                           "cntyfips": "099"},
+                           "gisacres": acres, "recareano": recareano,
+                           "cntyname": county, "cntyfips": fips},
             "geometry": {"rings": [[[x, y], [x + size, y],
                                     [x + size, y + size], [x, y + size],
                                     [x, y]]]}}
@@ -367,8 +375,10 @@ class TestScope:
 
 
 class TestResolveSubjectParcel:
-    def _hit_feature(self, parno, acres, x, y, size=0.002):
-        return _feature(parno, "SMITH, JOHN", acres, x, y, size)
+    def _hit_feature(self, parno, acres, x, y, size=0.002, county="Jackson",
+                     fips="099"):
+        return _feature(parno, "SMITH, JOHN", acres, x, y, size,
+                        county=county, fips=fips)
 
     def _patch(self, monkeypatch, feats):
         monkeypatch.setattr("scraper.nc_gis_lookup._nc1map_query",
@@ -432,7 +442,8 @@ class TestResolveSubjectParcel:
         assert any(r["parno"] == "WRONG" for r in got["acreage_mismatch"])
 
     def test_address_hit_with_matching_acreage_is_used(self, monkeypatch):
-        feats = [self._hit_feature("RIGHT", 10.5, -83.002, 34.999)]
+        feats = [self._hit_feature("RIGHT", 10.5, -83.002, 34.999,
+                                   county="Cherokee", fips="039")]
         monkeypatch.setattr("scraper.nc_gis_lookup._nc1map_query",
                             lambda *a, **k: feats)
         monkeypatch.setattr(
@@ -476,6 +487,51 @@ class TestResolveSubjectParcel:
         assert fa.resolve_subject_parcel(None, None,
                                          county="Jackson") is None
 
+    def test_a_public_parcel_is_never_the_listings_own_polygon(self,
+                                                               monkeypatch):
+        # Live: a 24.69 ac listing's pin fell inside the 25.47 ac USFS parcel
+        # beside it, and that polygon was then "adjacent" to USFS land —
+        # forest measured against forest.
+        monkeypatch.setattr(
+            "scraper.nc_gis_lookup._nc1map_query",
+            lambda *a, **k: [_feature("USFS-1", "USFS", 25.47, -83.002,
+                                      34.999, county="Swain", fips="173")])
+        got = fa.resolve_subject_parcel(35.0, -83.001, county="Swain",
+                                        expected_acres=24.69)
+        assert got["method"] == "point-only"
+        assert got["acreage_mismatch"][0]["reason"] == "government-owned parcel"
+
+    def test_a_same_numbered_lot_in_another_county_is_refused(
+            self, monkeypatch):
+        # PINs are unique only within a county and by_pin asks the STATEWIDE
+        # service, so a Jackson record must never become a Swain listing's own
+        # polygon — that would measure a forest line 200 miles away.
+        monkeypatch.setattr(
+            "scraper.nc_gis_lookup._nc1map_query",
+            lambda *a, **k: [_feature("1234-56-7890", "SMITH, JOHN", 5.0,
+                                      -83.002, 34.999)])
+        got = fa.resolve_subject_parcel(35.0, -83.001, county="Swain",
+                                        parcel="1234-56-7890",
+                                        expected_acres=5.0)
+        assert got["method"] == "point-only"
+        assert got["acreage_mismatch"][0]["reason"] == "parcel is in Jackson"
+
+    def test_a_private_parcel_wins_over_an_overlapping_public_one(
+            self, monkeypatch):
+        # Rolls overlap: a road right-of-way or the forest drawn over the lot.
+        # The bigger acreage is not the better answer.
+        monkeypatch.setattr(
+            "scraper.nc_gis_lookup._nc1map_query",
+            lambda *a, **k: [
+                _feature("PUBLIC", "USFS", 5_000.0, -83.002, 34.999,
+                         size=0.01, county="Swain", fips="173"),
+                _feature("MINE", "SMITH, JOHN", 5.0, -83.0015, 34.9995,
+                         size=0.001, county="Swain", fips="173"),
+            ])
+        got = fa.resolve_subject_parcel(35.0, -83.001, county="Swain",
+                                        expected_acres=5.0)
+        assert got["parno"] == "MINE"
+
 
 class TestSubjectPlausibility:
     def test_point_only_is_plausible(self):
@@ -497,6 +553,18 @@ class TestSubjectPlausibility:
     def test_an_unknown_method_is_not(self):
         assert not fa.subject_is_plausible({"method": "guess", "acres": 5.0},
                                            5.0)
+
+    def test_a_government_owned_subject_is_not_the_listing(self):
+        # Live: a 24.69 ac listing's pin fell inside the 25.47 ac USFS parcel
+        # beside it — forest measured against forest.
+        assert fa.subject_is_public({"owner": "USFS", "acres": 25.47})
+        assert fa.subject_is_public({"owner": "COUNTY OF SWAIN"})
+        assert not fa.subject_is_public({"owner": "SMITH, JOHN"})
+        assert not fa.subject_is_public(None)
+
+    def test_a_government_owned_polygon_is_not_plausible(self):
+        assert not fa.subject_is_plausible({"method": "point", "owner": "USFS",
+                                            "acres": 25.47}, 24.69)
 
 
 class TestAdjacencyTodo:
@@ -708,3 +776,250 @@ class TestFormatting:
     ])
     def test_kind_label_never_invents_an_owner(self, kind, expected):
         assert fr._kind_label(kind) == expected
+
+
+class TestMeasuredAcreage:
+    """A county's acreage field cannot be trusted in EITHER direction."""
+
+    def test_a_tenth_by_tenth_degree_square_is_about_371_acres(self):
+        ring = [(0.0, 35.0), (0.01, 35.0), (0.01, 35.01), (0.0, 35.01),
+                (0.0, 35.0)]
+        assert 365.0 < fa.polygon_area_acres([ring]) < 378.0
+
+    def test_rings_with_a_hole_lose_the_hole(self):
+        outer = [(0.0, 35.0), (0.01, 35.0), (0.01, 35.01), (0.0, 35.01),
+                 (0.0, 35.0)]
+        hole = [(0.0025, 35.0025), (0.0025, 35.0075), (0.0075, 35.0075),
+                (0.0075, 35.0025), (0.0025, 35.0025)]
+        whole = fa.polygon_area_acres([outer])
+        only_hole = fa.polygon_area_acres([hole])
+        both = fa.polygon_area_acres([outer, hole])
+        assert both == pytest.approx(whole - only_hole, abs=1.0)
+
+    def test_a_degenerate_ring_has_no_area(self):
+        assert fa.polygon_area_acres([[(0.0, 35.0), (0.01, 35.0)]]) == 0.0
+
+    def test_buncombes_zero_acreage_forest_is_still_public_land(self):
+        # Measured: Buncombe publishes gisacres = 0.0 on its Forest Service
+        # polygons, including 22,113-acre tracts of Pisgah.
+        ring = [(0.0, 35.0), (0.02, 35.0), (0.02, 35.02), (0.0, 35.02),
+                (0.0, 35.0)]
+        parcel = fa.PublicParcel("P", "UNITED STATES FOREST SERVICE",
+                                 "federal_forest", 0.0, "021", "Buncombe",
+                                 None, [ring])
+        assert parcel.acres == 0.0
+        assert parcel.holding_acres > 1_000
+        assert not parcel.fragment
+
+    def test_a_tract_copied_onto_a_fragment_is_flagged(self):
+        # Measured in Cherokee: one 130,388-acre tract total printed on
+        # polygons a few hundred feet across.
+        ring = [(0.0, 35.0), (0.0001, 35.0), (0.0001, 35.0001),
+                (0.0, 35.0001), (0.0, 35.0)]
+        parcel = fa.PublicParcel("P", "USDA FOREST SERVICE", "federal_forest",
+                                 130_388.76, "039", "Cherokee", None, [ring])
+        assert parcel.holding_acres == 130_388.76
+        assert parcel.fragment
+        assert "tract" in parcel.acres_label()
+        assert "polygon" in parcel.acres_label()
+
+    def test_a_plain_holding_is_labelled_by_its_acreage(self):
+        ring = [(0.0, 35.0), (0.01, 35.0), (0.01, 35.01), (0.0, 35.01),
+                (0.0, 35.0)]
+        parcel = fa.PublicParcel("P", "STATE OF NORTH CAROLINA", "state",
+                                 400.0, "087", "Haywood", None, [ring])
+        assert not parcel.fragment
+        assert parcel.acres_label() == "400.0 ac"
+
+    def test_measured_acreage_survives_the_index_cache(self):
+        ring = [(0.0, 35.0), (0.02, 35.0), (0.02, 35.02), (0.0, 35.02),
+                (0.0, 35.0)]
+        parcel = fa.PublicParcel("P", "USFS", "federal_forest", 0.0, "021",
+                                 "Buncombe", None, [ring])
+        back = fa.PublicParcel.from_dict(parcel.as_dict())
+        assert back.measured_acres == pytest.approx(parcel.measured_acres)
+        assert back.holding_acres > 1_000
+
+
+class TestPublicFetchScreen:
+    def _feats(self):
+        big = [(0.0, 35.0), (0.02, 35.0), (0.02, 35.02), (0.0, 35.02),
+               (0.0, 35.0)]          # ~1,485 acres of geometry
+        small = [(0.0, 35.0), (0.0005, 35.0), (0.0005, 35.0005),
+                 (0.0, 35.0005), (0.0, 35.0)]
+        return [
+            {"attributes": {"parno": "ZERO-ACRE-FOREST", "gisacres": 0.0,
+                            "ownname": "UNITED STATES FOREST SERVICE"},
+             "geometry": {"rings": [big]}},
+            {"attributes": {"parno": "SLIVER", "gisacres": None,
+                            "ownname": "COUNTY OF BUNCOMBE"},
+             "geometry": {"rings": [small]}},
+            {"attributes": {"parno": "SMALL-PARK", "gisacres": 12.0,
+                            "ownname": "BUNCOMBE COUNTY"},
+             "geometry": {"rings": [small]}},
+            {"attributes": {"parno": "PRIVATE", "gisacres": 5_000.0,
+                            "ownname": "PARKER FOREST PRODUCTS INC"},
+             "geometry": {"rings": [big]}},
+        ]
+
+    def test_holds_are_kept_on_geometry_when_the_roll_prints_nothing(
+            self, monkeypatch):
+        # The old SQL predicate (gisacres > 200) answered NOTHING for
+        # Buncombe; the screen now runs on the polygon too.
+        monkeypatch.setattr("scraper.nc_gis_lookup._nc1map_query",
+                            lambda params, **kw: self._feats())
+        got = fa.fetch_county_public_parcels("021", "Buncombe")
+        assert [p.parno for p in got] == ["ZERO-ACRE-FOREST"]
+
+    def test_the_acreage_filter_is_not_a_sql_predicate(self, monkeypatch):
+        calls = []
+        monkeypatch.setattr("scraper.nc_gis_lookup._nc1map_query",
+                            lambda params, **kw: calls.append(params) or [])
+        fa.fetch_county_public_parcels("021", "Buncombe")
+        assert "gisacres" not in calls[0]["where"]
+
+    def test_pages_are_walked_until_a_short_page(self, monkeypatch):
+        seen = []
+
+        def fake(params, **kw):
+            offset = int(params["resultOffset"])
+            seen.append(offset)
+            size = 3 if offset == 0 else 2      # page 1 full, page 2 short
+            return [{"attributes": {"parno": f"P{offset + i}",
+                                    "gisacres": 5_000.0,
+                                    "ownname": "USFS"},
+                     "geometry": {"rings": [[((offset + i) * 0.01, 35.0),
+                                             ((offset + i) * 0.01 + 0.01,
+                                              35.0),
+                                             ((offset + i) * 0.01 + 0.01,
+                                              35.01),
+                                             ((offset + i) * 0.01, 35.01),
+                                             ((offset + i) * 0.01, 35.0)]]}}
+                    for i in range(size)]
+
+        monkeypatch.setattr("scraper.nc_gis_lookup._nc1map_query", fake)
+        got = fa.fetch_county_public_parcels("021", "Buncombe", page_size=3)
+        assert seen == [0, 3]
+        assert len(got) == 5
+
+    def test_a_failed_page_is_not_silently_empty(self, monkeypatch):
+        monkeypatch.setattr("scraper.nc_gis_lookup._nc1map_query",
+                            lambda params, **kw: None)
+        assert fa.fetch_county_public_parcels("021", "Buncombe") == []
+
+
+class TestAcreageFieldFallback:
+    def test_recareano_answers_when_gisacres_is_zero(self):
+        got = fa._parcel_from_feat(_feature("B1", "SMITH, JOHN", 0.0, -83.0,
+                                            35.0, recareano="3.42"))
+        assert got["acres"] == 3.42
+
+    def test_gisacres_wins_when_both_are_published(self):
+        got = fa._parcel_from_feat(_feature("B2", "SMITH, JOHN", 5.5, -83.0,
+                                            35.0, recareano="3.42"))
+        assert got["acres"] == 5.5
+
+    def test_a_feature_reports_its_own_measured_area(self):
+        got = fa._parcel_from_feat(_feature("B3", "SMITH, JOHN", 0.0, -83.0,
+                                            35.0))
+        assert got["measured_acres"] > 0
+
+    def test_measured_area_joins_the_subject_guard(self):
+        # A county that prints no acreage must not switch the guard off.
+        tiny = fa._parcel_from_feat(_feature("T", "SMITH, JOHN", 0.0, -83.0,
+                                             35.0, size=0.001))    # ~3.7 ac
+        assert not fa._acreage_close(tiny, 40.0)
+        own = fa._parcel_from_feat(_feature("B", "SMITH, JOHN", 0.0, -83.0,
+                                            35.0, size=0.0033))    # ~40 ac
+        assert fa._acreage_close(own, 40.0)
+
+
+class TestPublicSizeFormatting:
+    def test_a_fragment_says_which_number_is_which(self):
+        text = fr._public_size({"acres": 130_388.76, "measured_acres": 0.004,
+                                "fragment": True})
+        assert "tract" in text and "polygon" in text
+
+    def test_a_rolloverse_county_reports_the_geometry_it_covers(self):
+        # gisacres 0 / polygon 22,113 ac: the polygon is the only true number.
+        text = fr._public_size({"acres": 0.0, "measured_acres": 22_113.6,
+                                "fragment": False})
+        assert text == "22,113.6 ac"
+
+    def test_a_matching_record_keeps_its_printed_acreage(self):
+        assert fr._public_size({"acres": 688.6, "measured_acres": 690.0,
+                                "fragment": False}) == "688.6 ac"
+
+    def test_records_written_before_this_pass_still_render(self):
+        assert fr._public_size({"acres": 2_443.8}) == "2,443.8 ac"
+
+
+class TestEmptyCountyReason:
+    """"No public land" and "no owner name" are different findings."""
+
+    def _coverage(self, **over):
+        base = {"039": {"county": "Cherokee", "parcels": 94,
+                        "largest_acres": 156_309.8, "fragments": 93,
+                        "cached": True},
+                "043": {"county": "Clay", "parcels": 0, "largest_acres": 0.0,
+                        "fragments": 0, "cached": True},
+                "175": {"county": "Transylvania", "parcels": 0,
+                        "largest_acres": 0.0, "fragments": 0, "cached": True,
+                        "unnamed_large": 28}}
+        base.update(over)
+        return base
+
+    def test_a_county_with_unnamed_tracts_is_blind_not_empty(self):
+        notes = "\n".join(fa.coverage_note(self._coverage()))
+        assert "no owner name" in notes
+        assert "Transylvania (28 record(s))" in notes
+        assert "Clay" not in notes.split("no owner name")[0]
+
+    def test_a_county_publishing_nothing_is_reported_plainly(self):
+        notes = "\n".join(fa.coverage_note(self._coverage()))
+        assert "Clay" in notes
+        assert "hold no government-owned parcel over 200 acres" in notes
+
+    def test_unnamed_tracts_are_counted_from_the_roll(self, monkeypatch):
+        calls = []
+
+        def fake(params, **kw):
+            calls.append(params["where"])
+            return [{"attributes": {"parno": "X", "gisacres": 21_600.3}}]
+
+        monkeypatch.setattr("scraper.nc_gis_lookup._nc1map_query", fake)
+        assert fa.unnamed_large_tracts("175") == 1
+        assert "ownname IS NULL OR ownname = ''" in calls[0]
+        assert "gisacres > 200" in calls[0]
+
+    def test_a_failed_count_reads_as_none_extra(self, monkeypatch):
+        monkeypatch.setattr("scraper.nc_gis_lookup._nc1map_query",
+                            lambda params, **kw: None)
+        assert fa.unnamed_large_tracts("175") == 0
+
+    def test_build_index_asks_why_an_empty_county_is_empty(self, monkeypatch):
+        asked = []
+        monkeypatch.setattr(fa, "load_cached_county", lambda fips: [])
+        monkeypatch.setattr(fa, "save_cached_county", lambda *a: None)
+        monkeypatch.setattr(fa, "fetch_county_public_parcels",
+                            lambda fips, county, *a, **k: [])
+        monkeypatch.setattr(fa, "unnamed_large_tracts",
+                            lambda fips: asked.append(fips) or 28)
+        monkeypatch.setattr(fa.time, "sleep", lambda *a: None)
+        _, cov = fa.build_index({"175": "Transylvania"})
+        assert cov["175"]["unnamed_large"] == 28
+        assert asked == ["175"]
+
+    def test_a_county_with_holdings_is_not_re_queried(self, monkeypatch):
+        monkeypatch.setattr(fa, "load_cached_county", lambda fips: None)
+        monkeypatch.setattr(fa, "save_cached_county", lambda *a: None)
+        monkeypatch.setattr(
+            fa, "fetch_county_public_parcels",
+            lambda fips, county, *a, **k: [fa.PublicParcel(
+                "P", "USFS", "federal_forest", 500.0, "099", "Jackson")])
+        monkeypatch.setattr(fa, "unnamed_large_tracts",
+                            lambda fips: (_ for _ in ()).throw(
+                                AssertionError("should not ask")))
+        monkeypatch.setattr(fa.time, "sleep", lambda *a: None)
+        _, cov = fa.build_index({"099": "Jackson"})
+        assert cov["099"]["parcels"] == 1

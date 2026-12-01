@@ -423,6 +423,8 @@ def stage_adjacency(args) -> int:
             p = geo["parcel"]
             nearest = {"parno": p.parno, "owner": p.owner, "kind": p.kind,
                        "acres": p.acres, "county": p.county,
+                       "measured_acres": round(p.measured_acres, 2),
+                       "fragment": p.fragment,
                        "gap_ft": geo["gap_ft"],
                        "geometry": geo["geometry"]}
         verdict, source, withheld = judge_verdict(why, nearest, subj,
@@ -479,6 +481,26 @@ def _num(value, digits: int = 2) -> str:
     return f"{number:,.{digits}f}".rstrip("0").rstrip(".")
 
 
+def _public_size(near: dict) -> str:
+    """How big the neighbouring public holding is, honestly.
+
+    The acreage the county prints is the assessor's number and wins when it
+    exists.  Where the roll publishes nothing (Buncombe's ``gisacres`` is 0.0
+    even on 22,000 acres of Pisgah) the polygon's own measured area is shown.
+    And where a county copies a whole tract's acreage onto one of its
+    fragments (Cherokee does: 130,389 acres on a polygon a few hundred feet
+    across) both numbers appear, so the reader knows which is which.
+    """
+    stated = float(near.get("acres") or 0.0)
+    measured = float(near.get("measured_acres") or 0.0)
+    if near.get("fragment"):
+        return (f"{stated:,.0f} ac tract "
+                f"({_num(measured, 1)} ac polygon here)")
+    if stated <= 0:
+        return f"{_num(measured, 1)} ac"
+    return f"{_num(stated, 1)} ac"
+
+
 def _evidence(row: dict) -> str:
     ev = row.get("description_evidence") or {}
     near = row.get("nearest_public") or {}
@@ -488,10 +510,9 @@ def _evidence(row: dict) -> str:
     if row.get("source") == "gis" and near:
         gap = near.get("gap_ft")
         owner = near.get("owner") or "public land"
-        acres = _num(near.get("acres"), 0)
         method = (row.get("subject") or {}).get("method")
         basis = "" if method in POLYGON_METHODS else " from the pin"
-        return f"{owner} ({acres} ac), {_num(gap, 0)} ft away{basis}"
+        return f"{owner} ({_public_size(near)}), {_num(gap, 0)} ft away{basis}"
     if ev.get("verdict") == "mention":
         return "description mentions forest, not adjacency"
     return "—"
@@ -749,7 +770,7 @@ def stage_report(args) -> int:
                 f"{_num(row.get('acres'))} | {_money(row.get('price'))} | "
                 f"{_num(row.get('elevation_ft'), 0)} | "
                 f"{near.get('owner') or '—'} "
-                f"({_num(near.get('acres'), 0)} ac) | "
+                f"({_public_size(near)}) | "
                 f"{_num(near.get('gap_ft'), 0)} | "
                 f"[Zillow]({row.get('url') or ''}) |")
         if len(close_calls) > 25:
