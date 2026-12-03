@@ -36,6 +36,7 @@ from __future__ import annotations
 
 import argparse
 import logging
+import re
 import sys
 from datetime import date
 from typing import Dict, List, Optional, Tuple
@@ -128,6 +129,73 @@ def apply_rentals_hygiene(conn, archive: bool = True,
     return stats
 
 
+def _norm_parcel(value: Optional[str]) -> str:
+    return re.sub(r"[^A-Z0-9]", "", (value or "").upper())
+
+
+def reparse_parcels(conn, archive: bool = True,
+                    today: Optional[str] = None) -> Dict[str, object]:
+    """Recover the FULL map/parcel/lot key from each notice's own text.
+
+    The scraper used to capture two groups ("0503C 014"); Troup publishes
+    three ("0503C 014 003"), and a two-group key is only a county prefix —
+    qPublic answers it with every lot under the map block and the enricher
+    refuses to guess. The notice itself is the authority for the full key.
+
+    With full keys restored, same-parcel duplicates (one property posted
+    under two notice keys) become visible; the earlier row is kept and the
+    extra archived, audited, reversible.
+    """
+    from .ga_publicnotice import _GA_LABELED_PARCEL_RE
+
+    stats: Dict[str, object] = {"recovered": [], "duplicates": []}
+    placeholders = ",".join(["?"] * len(RENTAL_SOURCES))
+    rows = conn.execute(
+        f"SELECT id, county, parcel_number, raw_source_text FROM properties"
+        f" WHERE status = 'active' AND source IN ({placeholders})"
+        f"   AND raw_source_text IS NOT NULL",
+        sorted(RENTAL_SOURCES)).fetchall()
+    for row in rows:
+        m = _GA_LABELED_PARCEL_RE.search(row["raw_source_text"] or "")
+        if not m:
+            continue
+        full = m.group(1).strip()
+        if len(_norm_parcel(full)) < 6:      # prose, not a parcel id
+            continue
+        if full != (row["parcel_number"] or "").strip():
+            stats["recovered"].append((row["id"], row["parcel_number"], full))
+            if archive:
+                conn.execute(
+                    "UPDATE properties SET parcel_number = ? WHERE id = ?",
+                    (full, row["id"]))
+    if archive:
+        conn.commit()
+
+    # Duplicates on the county's key (any spacing/case).
+    rows = conn.execute(
+        f"SELECT id, county, parcel_number FROM properties"
+        f" WHERE status = 'active' AND source IN ({placeholders})"
+        f"   AND parcel_number IS NOT NULL AND TRIM(parcel_number) != ''"
+        f" ORDER BY id", sorted(RENTAL_SOURCES)).fetchall()
+    seen: Dict[tuple, int] = {}
+    for row in rows:
+        key = (_norm_parcel(row["county"]), _norm_parcel(row["parcel_number"]))
+        first = seen.get(key)
+        if first is None:
+            seen[key] = row["id"]
+            continue
+        stats["duplicates"].append((row["id"], first))
+        if archive:
+            from .db import archive_property
+            archive_property(
+                conn, row["id"],
+                f"duplicate (same parcel as #{first})",
+                archived_by="system")
+    if archive:
+        conn.commit()
+    return stats
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(
         description="Reap rentals rows that stopped being product "
@@ -141,6 +209,14 @@ def main() -> int:
                                "%(message)s")
     from .db import _ensure_db
     conn = _ensure_db()
+    reparse = reparse_parcels(conn, archive=not args.dry_run)
+    if reparse["recovered"] or reparse["duplicates"]:
+        print(f"parcel reparse: {len(reparse['recovered'])} full key(s) "
+              f"recovered, {len(reparse['duplicates'])} duplicate(s)")
+        for pid, old, new in reparse["recovered"]:
+            print(f"  #{pid}: {old!r} -> {new!r}")
+        for pid, first in reparse["duplicates"]:
+            print(f"  #{pid} duplicate of #{first}")
     stats = apply_rentals_hygiene(conn, archive=not args.dry_run)
     conn.close()
 

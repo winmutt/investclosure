@@ -919,3 +919,13 @@ body {
 .list-item-header .row-check {
     margin-right: 0.35rem;
 }
+
+/* Rentals building verdict (county tax card) */
+.tile-building-yes {
+    color: #1a7f37;
+    font-weight: 600;
+}
+.tile-building-no {
+    color: #b35900;
+    font-weight: 600;
+}

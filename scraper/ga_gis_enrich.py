@@ -255,6 +255,145 @@ def clean_detail_url(url: Optional[str]) -> str:
 
 
 # ---------------------------------------------------------------
+# Situs address, land use and the building verdict (rentals product)
+# ---------------------------------------------------------------
+
+# An address cell that is really a parcel placeholder ("Parcel 0503C 014",
+# or bare PIN-shaped text) — never a location, and it poisons geocoding,
+# map links and the address-search anchor. Measured 2026-12-03: every
+# active troup row carried its PIN in the address column.
+_PIN_ADDRESS_RE = re.compile(
+    r"^(?:parcel\b.*|[0-9]{2,8}[A-Z]?(?:[\s-]+[0-9]{1,6}[A-Z]?){0,2})$",
+    re.IGNORECASE)
+
+
+def is_pin_address(address: Optional[str]) -> bool:
+    """True when the stored "address" is really a parcel number."""
+    a = (address or "").strip()
+    return bool(a) and bool(_PIN_ADDRESS_RE.match(a))
+
+
+# Record labels counties use for the parcel's physical (situs) address.
+# The MAILING address is deliberately not on this list — a tax-sale owner
+# mails elsewhere; the map must show the LAND.
+_SITUS_LABELS = ("location address", "situs address", "property location",
+                 "property address", "street address", "house address")
+_CITY_LABELS = ("city", "town", "locality", "municipality", "place")
+_ZIP_LABELS = ("zip code", "zip", "zipcode", "postal code", "zip4")
+# Square-footage labels that only exist when a structure exists.
+_BUILDING_SF_LABELS = ("heated square feet", "heated sq ft", "living area",
+                       "building square feet", "building area", "bldg sf",
+                       "gross building area", "res bldg area",
+                       "improved area", "area of building")
+# Tax-class / land-use wording that says the parcel is raw.
+_UNIMPROVED_WORDS_RE = re.compile(
+    r"vacant|unimprov|agricultur|\bag\b|timber|forestry|forest|raw land|"
+    r"empty|marsh|wetland|farm", re.IGNORECASE)
+_RESIDENTIAL_WORDS_RE = re.compile(
+    r"residential|res\s|one family|single family|dwelling|house|cabin|"
+    r"mobile|manufactured|townhouse|condo", re.IGNORECASE)
+
+
+def _clean_field(value: Optional[str]) -> str:
+    v = re.sub(r"\s+", " ", value or "").strip()
+    return "" if v.upper() in ("N/A", "NONE", "NULL", "-") else v
+
+
+def record_situs(fields: Dict[str, str]) -> Dict[str, str]:
+    """{'street','city','zip'} the record publishes (empty when missing).
+
+    House-address labels count too (Troup repeats the situs under "House
+    Address"), but never the owner's mailing address — that is where the
+    tax bill goes, not where the land is.
+    """
+    out = {"street": "", "city": "", "zip": ""}
+    for label in _SITUS_LABELS:
+        v = _clean_field((fields or {}).get(label))
+        if v:
+            out["street"] = v
+            break
+    for label in _CITY_LABELS:
+        v = _clean_field((fields or {}).get(label))
+        if v:
+            out["city"] = v
+            break
+    for label in _ZIP_LABELS:
+        m = re.search(r"\b\d{5}(?:-\d{4})?\b", (fields or {}).get(label, ""))
+        if m:
+            out["zip"] = m.group(0)
+            break
+    return out
+
+
+def city_from_notice(raw_text: Optional[str]) -> str:
+    """The city a GA notice names for the parcel ("in the City of
+    LaGrange, Troup County") — records do not always publish a clean city
+    field, the sale notice always does."""
+    m = re.search(r"(?:city|municipality)\s+of\s+([A-Z][A-Za-z'.\- ]{2,28}?)"
+                  r"[,\s]+(?:[A-Z][A-Za-z'\- ]+)?\s*County",
+                  raw_text or "", re.IGNORECASE)
+    return m.group(1).strip() if m else ""
+
+
+def building_verdict(fields: Dict[str, str]) -> Optional[int]:
+    """1 = the tax card shows a structure, 0 = the card says raw, None =
+    the card is silent (never guess: for rentals a false 1 buys dirt).
+
+    Evidence order, strongest first:
+    * a square-footage figure > 0 ("Heated Square Feet 1400") — a building;
+    * class / land-use wording naming the parcel vacant, agricultural,
+      timber etc. — raw land, even if a style row happens to linger;
+    * residential class + a building style ("R3-Residential" + "One
+      Family") — the tax card describes an improved residential parcel
+      (raw ground in these cards classes as A/U, never R with a style);
+    * otherwise silent.
+    """
+    for label in _BUILDING_SF_LABELS:
+        raw = (fields or {}).get(label)
+        m = re.search(r"\d[\d,]*", raw or "")
+        if m and int(m.group(0).replace(",", "")) > 0:
+            return 1
+    classy = " ".join(_clean_field((fields or {}).get(k)) for k in
+                      ("class", "land use", "land use description",
+                       "property use", "property use description",
+                       "use description", "use code description")
+                      if (fields or {}).get(k))
+    if classy and _UNIMPROVED_WORDS_RE.search(classy):
+        return 0
+    style = _clean_field((fields or {}).get("style"))
+    if style and _UNIMPROVED_WORDS_RE.search(style):
+        # a "Vacant" style row outvotes an R-code class: the class says
+        # which zone the land sits in, the style says what is on it
+        return 0
+    if style and _RESIDENTIAL_WORDS_RE.search(classy + " " + style):
+        return 1
+    return None
+
+
+def google_maps_link(street: str, city: str, zip_code: str = "",
+                     lat: Optional[float] = None,
+                     lon: Optional[float] = None,
+                     county: str = "") -> str:
+    """A WORKING Google Maps link for the parcel — pin first (a verified
+    geocode), then the full situs string. A street with no city falls back
+    to a county-scoped search ("395 Pine Hill Rd, Troup County, GA") —
+    county is certain (the notice sold it), a road inside one county is
+    findable on satellite. Never a search built from a PIN."""
+    if lat is not None and lon is not None:
+        return f"https://www.google.com/maps/search/?api=1&query={lat},{lon}"
+    parts = [p for p in (street, city, zip_code, "GA") if p]
+    if len(parts) < 3:
+        # no city/zip — a county-scoped street search still resolves
+        if street and county and not is_pin_address(street):
+            parts = [street, f"{county} County", "GA"]
+        else:
+            return ""
+    from urllib.parse import quote
+    return ("https://www.google.com/maps/search/"
+            + quote(" ".join(parts)))
+
+
+# ---------------------------------------------------------------
 # Browser layer
 # ---------------------------------------------------------------
 
@@ -482,16 +621,104 @@ def fetch_record(page, search_url: str, kind: str, value: str,
             "url": clean_detail_url(page.url)}
 
 
+_CENSUS_GEOCODE_URL = ("https://geocoding.geo.census.gov/geocoder/locations/"
+                       "onelineaddress?format=json"
+                       "&benchmark=Public_AR_Current&address={q}")
+
+
+def parse_census_match(payload: dict, county: str = "",
+                       index=None) -> Optional[Dict[str, object]]:
+    """The Georgia match from a Census onelineaddress payload, or None.
+
+    Response-shape history (measured): the docs describe ``geocode.x/y`` +
+    ``address_components`` (with ``zin``); the live service answers with
+    the ESRI-style **``coordinates.x/y`` + ``addressComponents``** (with
+    ``zip``) — 2026-12-03, geocoding.geo.census.gov. Both are read;
+    trusting either shape alone silently geocoded 0/7 on the first pass.
+
+    Only Georgia matches return: a "106 Dix St" found in another state is
+    a wrong pin, and a wrong pin on a map the buyer trusts is worse than
+    an address-only link. **State is not enough**: a city-less query for
+    Troup's "395 Pine Hill Rd" resolved 60 miles away in Bainbridge and
+    poisoned that row's city/zip/pin (measured 2026-12-03). When a
+    ``county`` and the town/ZIP index are given, the match's own zip/city
+    must map to that county — an index that has heard of neither accepts
+    (unknown ≠ contradiction).
+    """
+    for m in ((payload or {}).get("result") or {}).get("addressMatches") or []:
+        geo = m.get("coordinates") or m.get("geocode") or {}
+        lat, lon = geo.get("y"), geo.get("x")
+        if not lat or not lon:
+            continue
+        comps = (m.get("addressComponents")
+                 or m.get("address_components") or {})
+        if (comps.get("state") or "").upper() != "GA":
+            continue
+        zip_m = re.match(r"(\d{5})", comps.get("zip") or comps.get("zin")
+                         or "")
+        zip5 = zip_m.group(1) if zip_m else ""
+        city = (comps.get("city") or "").strip()
+        if county and index is not None:
+            known = (index.counties_for_zip(zip5, "GA")
+                     or index.counties_for_city(city, "GA"))
+            if known and county.strip().lower() not in known:
+                continue          # the pin drifted to another county
+        return {"lat": float(lat), "lon": float(lon),
+                "city": city, "zip": zip5}
+    return None
+
+
+def geocode_in_browser(page, one_line: str, county: str = "",
+                       index=None) -> Optional[Dict[str, object]]:
+    """Geocode through the camoufox context (``page.request`` shares the
+    browser's network path and answers outside the page's CORS sandbox).
+    Returns ``{'lat','lon','city','zip'}`` for a Georgia match inside
+    ``county`` (when the town/ZIP index is supplied)."""
+    if not one_line or len(one_line.split()) < 2:
+        return None
+    from urllib.parse import quote
+    try:
+        resp = page.request.get(_CENSUS_GEOCODE_URL.format(q=quote(one_line)),
+                                timeout=30000)
+        payload = resp.json() if resp.status == 200 else {}
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("geocode failed for %r: %s", one_line, exc)
+        return None
+    got = parse_census_match(payload, county=county, index=index)
+    time.sleep(0.6)   # stay inside the 2 req/s courtesy limit
+    return got
+
+
 # ---------------------------------------------------------------
 # Database pass
 # ---------------------------------------------------------------
 
+# Rows one enrichment pass may answer. Two queues in one predicate:
+#
+# * GA rows still missing acreage (the original pass, unchanged semantics);
+# * RENTALS rows the acreage test let settle but that are still not
+#   verifiable product — no usable address (or a PIN masquerading as one),
+#   no building verdict, no working map link. Measured 2026-12-03: the
+#   board's troup rows had acres settled but nothing a buyer can click.
+#   A browser attempt is expensive, so this queue is capped at
+#   ``verify_attempts`` < 2: a county record genuinely silent about its
+#   situs stops re-paying sessions after two tries (settle-once doctrine,
+#   same as ``qpublic_none`` for acreage).
 _NEEDS_SQL = (
-    "state='GA' AND status='active' AND acres IS NULL"
-    " AND (acres_source IS NULL OR acres_source NOT IN"
-    "     ('qpublic', 'qpublic_none'))"
+    "state='GA' AND status='active'"
     " AND ((parcel_number IS NOT NULL AND TRIM(parcel_number) != '')"
     "      OR (address IS NOT NULL AND TRIM(address) != ''))"
+    " AND ("
+    "   (acres IS NULL AND (acres_source IS NULL OR acres_source NOT IN"
+    "     ('qpublic', 'qpublic_none')))"
+    "   OR (source IN ({rentals_ph})"
+    "        AND acres_source IN ('qpublic', 'qpublic_none')"
+    "        AND COALESCE(verify_attempts, 0) < 2"
+    "        AND (has_building IS NULL"
+    "             OR address IS NULL OR TRIM(address) = ''"
+    "             OR google_maps_url IS NULL OR TRIM(google_maps_url) = ''"
+    "             OR latitude IS NULL))"
+    " )"
 )
 
 
@@ -516,14 +743,21 @@ def enrich_db(limit: Optional[int] = None) -> Dict[str, int]:
         limit = config.GA_ENRICH_LIMIT
     conn = D._ensure_db(config.db_path)
     stats = {"processed": 0, "updated": 0, "no_acres_published": 0,
-             "unmatched": 0, "failed": 0, "skipped_no_app": 0}
+             "unmatched": 0, "failed": 0, "skipped_no_app": 0,
+             "situs_filled": 0, "geocoded": 0}
 
     apps = load_apps()
     blocked = [c for c, meta in apps.items() if not meta.get("found")]
+    # Town/ZIP -> county index: the Census geocoder answers 60-mile
+    # look-alikes for city-less streets, so every pin is checked against
+    # the county the notice actually sold in.
+    from .geo_lookup import load_index
+    geo_index = load_index()
 
+    needs = _NEEDS_SQL.format(rentals_ph=",".join("?" * len(RENTAL_SOURCES)))
     county_counts = conn.execute(
-        f"SELECT county, COUNT(*) AS n FROM properties WHERE {_NEEDS_SQL}"
-        " GROUP BY county").fetchall()
+        f"SELECT county, COUNT(*) AS n FROM properties WHERE {needs}"
+        " GROUP BY county", sorted(RENTAL_SOURCES)).fetchall()
     allowed = [(r["county"] or "").strip().lower() for r in county_counts
                if (r["county"] or "").strip().lower() not in blocked]
     stats["skipped_no_app"] = sum(
@@ -538,10 +772,12 @@ def enrich_db(limit: Optional[int] = None) -> Dict[str, int]:
 
     placeholders = ",".join("?" * len(allowed))
     rows = conn.execute(
-        "SELECT id, source, county, parcel_number, address "
-        f"FROM properties WHERE {_NEEDS_SQL} AND lower(county) IN ({placeholders}) "
+        "SELECT id, source, county, parcel_number, address, city, zip_code,"
+        " latitude, longitude, google_maps_url, raw_source_text,"
+        " acres_source "
+        f"FROM properties WHERE {needs} AND lower(county) IN ({placeholders}) "
         "ORDER BY id LIMIT ?",
-        allowed + [limit],
+        sorted(RENTAL_SOURCES) + allowed + [limit],
     ).fetchall()
     todo = [dict(r) for r in rows]
     if not todo:
@@ -557,6 +793,15 @@ def enrich_db(limit: Optional[int] = None) -> Dict[str, int]:
             parcel = (prop["parcel_number"] or "").strip()
             address = (prop["address"] or "").strip()
             stats["processed"] += 1
+            # Rows queued ONLY for verifiability (acreage already settled)
+            # pay at most two browser attempts — settle-once doctrine.
+            if (prop["source"] in RENTAL_SOURCES
+                    and (prop["acres_source"] or "") in
+                    ("qpublic", "qpublic_none")):
+                conn.execute(
+                    "UPDATE properties SET verify_attempts ="
+                    " COALESCE(verify_attempts,0)+1 WHERE id=?", (pid,))
+                conn.commit()
 
             meta = apps.get(county)
             if meta is None:
@@ -579,7 +824,11 @@ def enrich_db(limit: Optional[int] = None) -> Dict[str, int]:
 
             # The notice's PIN wins; a row with only a street address (most
             # mountain-county notices print no PIN) goes through the county's
-            # address search, which the same form provides.
+            # address search, which the same form provides. A PIN-shaped
+            # "address" ("Parcel 0503C 014") is no address at all — it must
+            # never anchor the address search.
+            if is_pin_address(address):
+                address = ""
             if parcel:
                 kind, value = "pin", parcel
             else:
@@ -624,6 +873,70 @@ def enrich_db(limit: Optional[int] = None) -> Dict[str, int]:
             else:
                 updates["acres"] = acres
 
+            # ---- verifiability: situs address, land use, building verdict.
+            # The record is already verified (fetch_record refused anything
+            # whose Parcel Number does not equal ours), so its situs fields
+            # are the county's own truth about THIS parcel.
+            rec_fields = rec["fields"]
+            canon = _clean_field(rec_fields.get("parcel number"))
+            if canon and normalize_key(canon) != normalize_key(parcel):
+                updates["parcel_number"] = canon   # the county's full key
+            land_use = (_clean_field(rec_fields.get("class"))
+                        or _clean_field(rec_fields.get("land use description"))
+                        or _clean_field(rec_fields.get("land use")))
+            if land_use:
+                updates["land_use"] = land_use[:120]
+            verdict = building_verdict(rec_fields)
+            if verdict is not None:
+                updates["has_building"] = verdict
+            situs = record_situs(rec_fields)
+            cur_addr = (prop["address"] or "").strip()
+            if situs["street"] and (not cur_addr or is_pin_address(cur_addr)):
+                updates["address"] = situs["street"][:120]
+                stats["situs_filled"] = stats.get("situs_filled", 0) + 1
+            if situs["city"] and not (prop["city"] or "").strip():
+                updates["city"] = situs["city"][:60]
+            elif "city" not in updates and not (prop["city"] or "").strip():
+                # Troup's card has no city cell; its sale notice always
+                # names one ("in the City of LaGrange, Troup County").
+                notice_city = city_from_notice(prop["raw_source_text"])
+                if notice_city:
+                    updates["city"] = notice_city[:60]
+            if situs["zip"] and not (prop["zip_code"] or "").strip():
+                updates["zip_code"] = situs["zip"]
+
+            # Rentals rows also get coordinates + a working Google Maps
+            # link: the buyer verifies the house on satellite imagery, so
+            # the link must resolve to THIS parcel, never a PIN search.
+            if prop["source"] in RENTAL_SOURCES:
+                best_addr = updates.get("address") or (
+                    cur_addr if not is_pin_address(cur_addr) else "")
+                best_city = (updates.get("city")
+                             or (prop["city"] or "").strip()
+                             or city_from_notice(prop["raw_source_text"]))
+                best_zip = updates.get("zip_code") or (prop["zip_code"] or "")
+                lat = prop["latitude"]
+                lon = prop["longitude"]
+                if (lat is None or lon is None) and best_addr:
+                    got = geocode_in_browser(
+                        page, f"{best_addr}, {best_city}, GA".replace(", ,", ","),
+                        county=prop["county"] or "", index=geo_index)
+                    if got:
+                        lat, lon = got["lat"], got["lon"]
+                        updates["latitude"], updates["longitude"] = lat, lon
+                        if got.get("city") and not (prop["city"] or "").strip() \
+                                and "city" not in updates:
+                            updates["city"] = str(got["city"])[:60]
+                        if got.get("zip") and not (prop["zip_code"] or "").strip():
+                            updates["zip_code"] = got["zip"]
+                        stats["geocoded"] = stats.get("geocoded", 0) + 1
+                if not (prop["google_maps_url"] or "").strip():
+                    link = google_maps_link(best_addr or "", best_city,
+                                            best_zip, lat, lon,
+                                            county=prop["county"] or "")
+                    if link:
+                        updates["google_maps_url"] = link
+
             set_parts = ", ".join(f"{k}=?" for k in updates)
             conn.execute(f"UPDATE properties SET {set_parts} WHERE id=?",
                          list(updates.values()) + [pid])
@@ -645,9 +958,11 @@ def enrich_db(limit: Optional[int] = None) -> Dict[str, int]:
 
     conn.close()
     logger.info("qPublic enrichment: %s filled, %s no-acres-published, "
-                "%s linked-only, %s unmatched, %s no-app, %s failed",
+                "%s situs addresses, %s geocoded, %s unmatched, %s no-app, "
+                "%s failed",
                 stats["updated"], stats["no_acres_published"],
-                stats.get("linked", 0), stats["unmatched"],
+                stats["situs_filled"], stats["geocoded"],
+                stats["unmatched"],
                 stats["skipped_no_app"], stats["failed"])
     return stats
 

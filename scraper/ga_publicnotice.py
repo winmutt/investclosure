@@ -109,10 +109,11 @@ _PARCEL_SPLIT_RE = re.compile(
 # "BEING KNOWN AS PARCEL 0034D 002".
 _GA_LABELED_PARCEL_RE = re.compile(
     r"(?:Tax\s+Parcel(?:\s+(?:ID|No\.?|Number))?|"
-    r"Tax\s+Map\s*&\s*Parcel(?:\s+Number)?|"
-    r"\bAPN\b|\bPIN\b|Map\s*/\s*Parcel(?:\s+Number)?|"
+    r"Tax\s+Map\s*(?:&|and)\s*Parcel(?:\s+Number)?|"
+    r"\bMap\s*(?:&|/|and)\s*Parcel(?:\s+Number)?|"
+    r"\bAPN\b|\bPIN\b|"
     r"Parcel\s+(?:ID|No\.?|Number))\s*[:#.]?\s*"
-    r"([0-9]{1,8}[A-Za-z]?(?:[-\s][0-9]{1,6}[A-Za-z]?)?)",
+    r"([0-9]{1,8}[A-Za-z]?(?:[-\s][0-9]{1,6}[A-Za-z]?){0,2})",
     re.IGNORECASE,
 )
 # Acreage within a single parcel block. Two forms:
@@ -325,7 +326,12 @@ class GAPublicNoticeScraper(PublicNoticeScraper):
             return None
         m2 = _GA_PARCEL_NO_RE.search(text)
         if m2:
-            return f"Parcel {m2.group(1)}"
+            # Never "Parcel <PIN>" into the ADDRESS column: a parcel number
+            # is not a street address (no geocoding, no map link, and the
+            # dashboard pretends it is location the user can verify). The
+            # PIN lives in parcel_number; qPublic enrichment supplies the
+            # real situs address.
+            return None
         return None
 
     @staticmethod
@@ -503,7 +509,10 @@ class GAPublicNoticeScraper(PublicNoticeScraper):
             listing_id = f"{county}:addr:{slug}"
         else:
             listing_id = f"{county}:notice:{fallback_key}"
-        address = street or (f"Parcel {parcel_no}" if parcel_no else None)
+        # No street in the notice: address stays EMPTY (the PIN is not an
+        # address — see _extract_ga_address); qPublic enrichment backfills
+        # the verified situs address later.
+        address = street
 
         return [GAPublicNoticeScraper._make_property(
             county=county, parcel_no=parcel_no, street=street, address=address,
@@ -550,7 +559,7 @@ class GAPublicNoticeScraper(PublicNoticeScraper):
                 from .courthouses import is_courthouse_address
                 if is_courthouse_address(street, block_county, "GA"):
                     street = None
-            address = street or f"Parcel {parcel_no}"
+            address = street  # never "Parcel <PIN>": a PIN is not an address
             parcels.append(GAPublicNoticeScraper._make_property(
                 county=block_county, parcel_no=parcel_no, street=street,
                 address=address,

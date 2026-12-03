@@ -64,6 +64,13 @@
                     ≈${{ "%.0f"|format(prop.market_rent_monthly) }}/mo
                 </span>
                 {% endif %}
+                {% if prop.has_building is not none %}
+                <span class="tile-meta-divider">·</span>
+                <span class="{{ 'tile-building-yes' if prop.has_building else 'tile-building-no' }}"
+                      title="{{ 'County tax card lists improvements — there is a building' if prop.has_building else 'County tax card lists no improvements — unimproved land' }}">
+                    {{ '🏠 Building' if prop.has_building else '🚧 Raw land' }}
+                </span>
+                {% endif %}
                 {% if prop.bedrooms or prop.bathrooms %}
                 <span class="tile-meta-divider">·</span>
                 <span class="tile-beds-baths" title="Bedrooms / bathrooms">

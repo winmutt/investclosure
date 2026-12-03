@@ -123,6 +123,14 @@
                     {% if prop.latitude and prop.longitude %}
                     <p><strong>Coordinates:</strong> {{ "%.4f"|format(prop.latitude) }}°, {{ "%.4f"|format(prop.longitude) }}°</p>
                     {% endif %}
+                    {% if prop.has_building is not none %}
+                    <p><strong>Building:</strong>
+                        {% if prop.has_building %}Yes — county tax card lists improvements{% else %}No — unimproved land (county tax card){% endif %}
+                    </p>
+                    {% endif %}
+                    {% if prop.land_use %}
+                    <p><strong>Land Use (tax card):</strong> {{ prop.land_use }}</p>
+                    {% endif %}
                 </div>
 
                 <div class="prop-detail-section prop-links-section">

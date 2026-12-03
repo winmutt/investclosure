@@ -771,3 +771,60 @@ class TestRentalsHygiene:
                         auction_date=future)
         assert self._status(conn, walker)[0] == "archived"
         conn.close()
+
+
+class TestParcelReparse:
+    """Full map/parcel/lot keys come from the notices themselves — a
+    two-group key is only a prefix qPublic cannot resolve."""
+
+    def test_full_key_recovered_and_duplicate_collapsed(self, tmp_path):
+        from scraper.db import _ensure_db, insert_property
+        from scraper.backfill_rentals import reparse_parcels
+        conn = _ensure_db(tmp_path / "rp.db")
+
+        def add(lid, parcel, raw):
+            _, row = insert_property(
+                conn, source="ga_tax_rentals", source_listing_id=lid,
+                url=None, address=None, city=None, county="Troup",
+                state="GA", zip_code=None, latitude=None, longitude=None,
+                price_cents=0, acres=None, parcel_number=parcel,
+                raw_source_text=raw)
+            return row["id"]
+
+        raw = ("NOTICE OF FORECLOSURE ... Map and Parcel: 0503C 014 003 "
+               "All that tract ... in the City of LaGrange, Troup County")
+        a = add("troup:0503C 014", "0503C 014", raw)
+        b = add("troup:notice:9460366", None, raw)
+        c = add("troup:0521 000", "0521 000",
+                "Map and Parcel: 0521 000 060 All that tract")
+        stats = reparse_parcels(conn)
+        assert sorted(x[0] for x in stats["recovered"]) == sorted([a, b, c])
+        got = dict(conn.execute(
+            "SELECT id, parcel_number FROM properties").fetchall())
+        assert got[a] == got[b] == "0503C 014 003"
+        assert got[c] == "0521 000 060"
+        dup = conn.execute("SELECT status, archive_reason FROM properties"
+                           " WHERE id=?", (b,)).fetchone()
+        assert dup["status"] == "archived"
+        assert f"#{a}" in dup["archive_reason"]
+        # idempotent: keys stable, nothing new to collapse
+        again = reparse_parcels(conn)
+        assert again["recovered"] == [] and again["duplicates"] == []
+
+    def test_prose_never_becomes_a_parcel(self, tmp_path):
+        from scraper.db import _ensure_db, insert_property
+        from scraper.backfill_rentals import reparse_parcels
+        conn = _ensure_db(tmp_path / "rp2.db")
+        _, row = insert_property(
+            conn, source="ga_tax_rentals", source_listing_id="x", url=None,
+            address=None, city=None, county="Troup", state="GA",
+            zip_code=None, latitude=None, longitude=None, price_cents=0,
+            acres=None, parcel_number=None,
+            raw_source_text="The parcel number of the sale is subject to"
+                            " change. Parcel 45 feet of right of way")
+        conn.commit()
+        stats = reparse_parcels(conn)
+        assert stats["recovered"] == []
+        assert conn.execute("SELECT parcel_number FROM properties WHERE"
+                            " id=?", (row["id"],)).fetchone()[0] is None
+        conn.close()

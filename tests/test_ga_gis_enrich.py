@@ -271,8 +271,13 @@ class TestEnrichDb:
         conn.close()
         assert row["acres"] is None
         assert row["acres_source"] == "qpublic_none"
-        # ...and the second pass has nothing left to do.
-        assert G.enrich_db()["processed"] == 0
+        # The acreage question is settled — but the rentals board also
+        # demands a verifiable location, so the row re-queues (CAPPED) for
+        # situs/building/map. This canned record is silent about all three,
+        # so after two paid attempts the queue stops re-paying for it.
+        assert G.enrich_db()["processed"] == 1   # verifiability attempt 1
+        assert G.enrich_db()["processed"] == 1   # verifiability attempt 2
+        assert G.enrich_db()["processed"] == 0   # capped — never again
 
     def test_record_without_an_acres_field_stays_open(self, ga_db, fake_browser,
                                                       monkeypatch):
@@ -504,3 +509,213 @@ class TestDiscoveryIsHonest:
         assert stats["skipped_no_app"] == 1
         assert strict_browser["saved"][-1]["fannin"]["found"] is False
 
+
+
+# ---------------------------------------------------------------------------
+# rentals verifiability: situs address, building verdict, working map link
+# ---------------------------------------------------------------------------
+
+TROUP_CARD = {
+    "parcel number": "0503C014003",
+    "location address": "106 DIX ST",
+    "class": "R3-Residential",
+    "acres": "0.15",
+    "style": "One Family",
+    "heated square feet": "1400",
+    "number of bedrooms": "3",
+    "year built": "1900",
+}
+
+
+class TestRentalsVerification:
+    def test_pin_shapes_are_not_addresses(self):
+        assert G.is_pin_address("Parcel 0503C 014")
+        assert G.is_pin_address("0503C 014 003")
+        assert not G.is_pin_address("106 DIX ST")
+        assert not G.is_pin_address("37 Lafayette Drive")
+        assert not G.is_pin_address("")
+        assert not G.is_pin_address(None)
+
+    def test_situs_reads_location_not_mailing(self):
+        situs = G.record_situs(TROUP_CARD)
+        assert situs["street"] == "106 DIX ST"
+        # Troup's card has no clean city/zip cell — empty, never invented
+        assert situs["city"] == "" and situs["zip"] == ""
+        mailed = G.record_situs({"mailing address": "PO BOX 741 HOGANSVILLE"})
+        assert mailed["street"] == ""     # where the bill goes ≠ where the land is
+        z = G.record_situs({"situs address": "5 MAIN ST",
+                            "city": "LaGrange", "zip code": "30240-1234"})
+        assert z == {"street": "5 MAIN ST", "city": "LaGrange",
+                     "zip": "30240-1234"}
+
+    def test_building_verdict_evidence_order(self):
+        assert G.building_verdict(TROUP_CARD) == 1          # 1400 heated SF
+        assert G.building_verdict({"heated square feet": "0",
+                                   "class": "A-Agricultural"}) == 0
+        # a lingering style row cannot outvote an unimproved class
+        assert G.building_verdict({"class": "U-Unimproved",
+                                   "style": "One Family"}) == 0
+        # residential class + style, no SF row published: still a building
+        assert G.building_verdict({"class": "R3-Residential",
+                                   "style": "One Family"}) == 1
+        # silent cards stay NULL — a false 1 buys dirt
+        assert G.building_verdict({"acres": "40"}) is None
+        assert G.building_verdict({"class": "C-Commercial"}) is None
+
+    def test_city_from_notice(self):
+        assert G.city_from_notice(
+            "situate, lying and being in the City of LaGrange, "
+            "Troup County, Georgia") == "LaGrange"
+        assert G.city_from_notice("being in the Municipality of Winterville, "
+                                  "Clarke County") == "Winterville"
+        assert G.city_from_notice("in Troup County, Georgia") == ""
+        assert G.city_from_notice(None) == ""
+
+    def test_map_link_pin_first_and_never_bare(self):
+        link = G.google_maps_link("106 DIX ST", "LaGrange", "30240",
+                                  32.8868, -85.0412)
+        assert link == ("https://www.google.com/maps/search/"
+                        "?api=1&query=32.8868,-85.0412")
+        link = G.google_maps_link("106 DIX ST", "LaGrange")
+        assert link.startswith("https://www.google.com/maps/search/")
+        assert "DIX" in link.upper() and "LAGRANGE" in link.upper()
+        # a street with no city/zip is not a searchable place
+        assert G.google_maps_link("106 DIX ST", "") == ""
+
+    def test_map_link_falls_back_to_a_county_scoped_search(self):
+        """A Troup notice sells the parcel — the county is certain even
+        when no city is, and a road inside one county is findable."""
+        link = G.google_maps_link("395 PINE HILL RD", "", county="Troup")
+        assert link.startswith("https://www.google.com/maps/search/")
+        assert "PINE" in link.upper() and "TROUP" in link.upper()
+        # a PIN is still never searchable, county or not
+        assert G.google_maps_link("Parcel 0521 000", "", county="Troup") == ""
+
+    def test_geocode_must_stay_in_the_county_the_notice_sold(self):
+        """Measured 2026-12-03: city-less '395 PINE HILL RD, GA' resolved
+        to Bainbridge — 60 miles from Troup County — and poisoned the
+        row's city/zip/pin. The town/ZIP index vetoes that."""
+        from scraper.geo_lookup import load_index
+        idx = load_index()
+
+        def payload(city, zc):
+            return {"result": {"addressMatches": [{
+                "coordinates": {"x": -84.61, "y": 30.99},
+                "addressComponents": {"state": "GA", "city": city,
+                                      "zip": zc}}]}}
+
+        assert G.parse_census_match(payload("BAINBRIDGE", "39817"),
+                                    county="Troup", index=idx) is None
+        # 30241 spans troup+meriwether — a Troup row accepts
+        assert G.parse_census_match(payload("LAGRANGE", "30241"),
+                                    county="Troup", index=idx) is not None
+        # a place the index has never heard of is unknown, not a conflict
+        assert G.parse_census_match(payload("SOMEWHERE", "99999"),
+                                    county="Troup", index=idx) is not None
+        # no county/index given: state guard alone (unit-level callers)
+        assert G.parse_census_match(payload("BAINBRIDGE", "39817")) is not None
+
+    def test_census_match_reads_both_response_shapes(self):
+        """Two shapes, both real (geocoding.geo.census.gov): the LIVE one
+        is ESRI-style camelCase — ``coordinates.x/y`` + ``addressComponents``
+        with ``zip`` — measured 2026-12-03; the documented one is
+        ``geocode.x/y`` + ``address_components`` with ``zin``. Reading
+        either shape alone silently geocoded 0/7."""
+        live = {"result": {"addressMatches": [{
+            "matchedAddress": "106 DIX ST, LAGRANGE, GA, 30241",
+            "coordinates": {"x": -85.024142, "y": 33.034244},
+            "addressComponents": {"state": "GA", "city": "LAGRANGE",
+                                  "zip": "30241"}}]}}
+        got = G.parse_census_match(live)
+        assert got["lat"] == 33.034244 and got["lon"] == -85.024142
+        assert got["city"] == "LAGRANGE" and got["zip"] == "30241"
+        documented = {"result": {"addressMatches": [{
+            "geocode": {"x": -85.03, "y": 32.89},
+            "address_components": {"state": "GA", "city": "LaGrange",
+                                   "zin": "30240"}}]}}
+        got = G.parse_census_match(documented)
+        assert got["lat"] == 32.89 and got["zip"] == "30240"
+        # wrong state: a "106 Dix St" in Alabama is a wrong pin, refused
+        live["result"]["addressMatches"][0]["addressComponents"][
+            "state"] = "AL"
+        assert G.parse_census_match(live) is None
+        assert G.parse_census_match({}) is None
+        assert G.parse_census_match({"result": {"addressMatches": []}}) is None
+
+    def test_vacant_style_outvotes_residential_class(self):
+        # "R3-Residential" is the TAX USE ZONE; a Vacant style row says
+        # nothing is built there — that is exactly the raw-land trap.
+        assert G.building_verdict({"class": "R3-Residential",
+                                   "style": "Vacant"}) == 0
+        assert G.building_verdict({"class": "R3-Residential",
+                                   "style": "One Family"}) == 1
+
+
+class TestEnrichDbVerification:
+    def _rental(self, conn, **kw):
+        if "parcel" in kw:
+            kw["parcel_number"] = kw.pop("parcel")
+        base = dict(source="ga_tax_rentals", source_listing_id=kw.pop("lid"),
+                    url="http://x", address=None, city=None, county="Troup",
+                    state="GA", zip_code=None, latitude=None, longitude=None,
+                    price_cents=0, acres=None, parcel_number=None)
+        base.update(kw)
+        _, row = insert_property(conn, **base)
+        return row["id"]
+
+    def test_settled_acres_row_still_queues_for_verifiability(
+            self, ga_db, fake_browser, monkeypatch):
+        """The board's troup rows: acreage settled, but nothing a buyer can
+        click — the queue must take them again for situs/verdict/map."""
+        conn = _ensure_db(ga_db)
+        pid = self._rental(
+            conn, lid="t1", parcel="0503C 014 003", acres=0.15,
+            address="Parcel 0503C 014",
+            raw_source_text="... in the City of LaGrange, Troup County, "
+                            "Georgia ...")
+        conn.execute("UPDATE properties SET acres_source='qpublic'"
+                     " WHERE id=?", (pid,))
+        conn.commit()
+        _patch_records(monkeypatch, {
+            ("pin", "0503C 014 003"): {
+                "fields": dict(TROUP_CARD), "acres": 0.15,
+                "url": "https://qpublic/rec1"}})
+        monkeypatch.setattr(G, "geocode_in_browser",
+                            lambda page, q, county="", index=None:
+                            {"lat": 32.8868, "lon": -85.0412,
+                             "city": "LaGrange", "zip": "30240"})
+        stats = G.enrich_db()
+        assert stats["processed"] == 1 and stats["situs_filled"] == 1
+        row = conn.execute("SELECT * FROM properties WHERE id=?",
+                           (pid,)).fetchone()
+        assert row["address"] == "106 DIX ST"        # PIN replaced
+        assert row["city"] == "LaGrange"             # from the notice
+        assert row["has_building"] == 1
+        assert row["land_use"] == "R3-Residential"
+        assert abs(row["latitude"] - 32.8868) < 1e-6
+        assert "query=32.8868,-85.0412" in row["google_maps_url"]
+        conn.close()
+
+    def test_pin_shaped_address_never_anchors_the_address_search(
+            self, ga_db, fake_browser, monkeypatch):
+        conn = _ensure_db(ga_db)
+        self._rental(conn, lid="t2", parcel=None,
+                     address="Parcel 0521 000")
+        _patch_records(monkeypatch, {})   # nothing would match anyway
+        stats = G.enrich_db()
+        assert stats["processed"] == 1 and stats["unmatched"] == 1
+        conn.close()
+
+    def test_mountains_rows_do_not_requeue_for_verdicts(
+            self, ga_db, fake_browser, monkeypatch):
+        """A settled GA mountains row with a real address is done; the
+        rentals verifiability clause must not re-pay browser sessions."""
+        conn = _ensure_db(ga_db)
+        pid = self._rental(conn, lid="m1", source="ga_publicnotice",
+                           county="Gilmer", acres=0.89,
+                           address="37 Lafayette Drive")
+        conn.execute("UPDATE properties SET acres_source='qpublic'"
+                     " WHERE id=?", (pid,))
+        conn.commit()
+        assert G.enrich_db()["processed"] == 0
+        conn.close()

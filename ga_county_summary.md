@@ -240,6 +240,32 @@ needed — each failure mode was reproduced):
 
 ---
 
+## 8. Troup County (Verified 2026-12-03 — rentals board enrichment)
+
+- qPublic: `App=TroupCountyGA`, **AppID=633, LayerID=18434**; parcel/address
+  search page **PageID=8220**
+  (`Application.aspx?AppID=633&LayerID=18434&PageTypeID=2&PageID=8220`);
+  the verified record prints on PageID=8224 (`PageTypeID=4`).
+- **Parcel key = THREE groups: map parcel lot** — space separated
+  (`0503C 014 003`). A two-group key (`0503C 014`) is only a county
+  PREFIX: the search answers every lot under the map block (9, 34, 79 rows
+  measured) and the enricher rightly refuses to guess. Troup notices
+  publish the full triple under **"Map and Parcel:"** — the old
+  scraper regex captured two groups, which is why every troup row sat
+  unanswerable until 2026-12-03.
+- Record fields (measured on 0503C 014 003 = 106 DIX ST, LaGrange):
+  `Parcel Number`, **`Location Address`** (the situs — what the map link
+  and geocoding need), `Legal Description` (repeats the situs when one
+  exists), **`Class`** ("R3-Residential"), `Zoning`, `Acres`, `Style`
+  ("One Family"), **`Heated Square Feet`** (1400), `Year Built`, bed/bath
+  rows, `Value`, `House Address`. No clean city or zip cell — the sale
+  notice's "in the City of LaGrange, Troup County" supplies the city.
+- The record's **Sale table** is gold for this product: it carries the
+  Sheriff's Tax Sale history (8/5/2025, $14,600) — the chain the tax-sale
+  row is actually selling into.
+
+---
+
 ## Verification log
 - **2026-08-25** — Lumpkin (`AppID=991`) and White (`AppID=982`) qPublic app
   IDs / pages verified directly from working deep links; `gis_urls.py`

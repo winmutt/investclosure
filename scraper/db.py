@@ -64,6 +64,8 @@ CREATE TABLE IF NOT EXISTS properties (
     gis_url           TEXT,
     elevation_ft      REAL,
     market_rent_monthly REAL,
+    has_building      INTEGER,
+    verify_attempts   INTEGER,
     parcel_screenshot TEXT,
     manual_acres_set TEXT,
     manual_acres_override REAL,
@@ -193,6 +195,10 @@ def _apply_migrations(conn: sqlite3.Connection) -> None:
         # from the RentCast screen (scraper/rent_scope.py), stamped at insert.
         ("market_rent_monthly",
          "ALTER TABLE properties ADD COLUMN market_rent_monthly REAL"),
+        ("has_building",
+         "ALTER TABLE properties ADD COLUMN has_building INTEGER"),
+        ("verify_attempts",
+         "ALTER TABLE properties ADD COLUMN verify_attempts INTEGER"),
     ]
     for col, sql in col_migrations:
         if col not in existing:

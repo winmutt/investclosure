@@ -71,7 +71,7 @@ sed -n '1000,$p' scraper/tmp/debug.log 2>/dev/null || tail -50 scraper/tmp/debug
 | `scraper/al_publicnotice.py` | AL public-notice foreclosure scraper — alabamapublicnotices.com (IPA WebForms: per-category select + per-county checkbox), full notice text as raw source; no statewide parcel service → Maps links only |
 | `scraper/ky_publicnotice.py` | **RETIRED 2026-11-17** (all 5 KY counties outside the radius) — kypublicnotice.com (Newz Group CodeIgniter app, NOT WebForms: POST search + hidden `page` pagination), full newspaper-page PDF text as raw source, Master-Commissioner anchor-window extraction; Maps links only. Module kept, unregistered in `run.py` |
 | `scraper/nc_gis_lookup.py` | NC OneMap parcel lookup — statewide service for all 100 NC counties; `street_only`/`has_house_number` address prep, `search_owner_parcels_in_nc1map` multi-parcel tracts, `_like_patterns` (case-folded + padded-spacing LIKE ladder), `enrich_properties(backlog=N)` retries the older NC backlog |
-| `scraper/ga_gis_enrich.py` | GA acreage enrichment — drives each county's own qPublic parcel/address SEARCH through camoufox (no guessed `KeyValue`), verifies the record it returns, settles "county publishes no acreage" as `acres_source='qpublic_none'`, discovers and caches search pages in `scraper/ga_qpublic_apps.json` |
+| `scraper/ga_gis_enrich.py` | GA parcel enrichment — drives each county's own qPublic parcel/address SEARCH through camoufox (no guessed `KeyValue`), verifies the record it returns, settles "county publishes no acreage" as `acres_source='qpublic_none'`, and backfills **situs address + land use + `has_building` verdict + Census-geocoded coords (reads both response shapes — the live ESRI-style camelCase and the documented snake_case — and vetoes any match whose zip/city maps to a different county) + working Google Maps link** (rentals verifiability queue, 2 attempts via `verify_attempts`); discovers and caches search pages in `scraper/ga_qpublic_apps.json` |
 | `scraper/ga_qpublic_apps.json` | Runtime registry: each GA county's discovered qPublic search page (`AppID`/`LayerID`/`PageID`), `found: false` for counties with none |
 | `scraper/street_canon.py` | Shared street-word canonicalization (MTN/MOUNTAIN, DRIVE/DR …) used by the NC, TN, Knox and GA enrichers |
 | `scraper/elevation.py` | Per-parcel ground elevation from USGS 3DEP (key-free) — fills `elevation_ft`, archives below `MIN_ELEVATION` |
@@ -655,6 +655,64 @@ All paths configurable via env vars — **no hardcoded paths**:
 | `NCONEMAP_TLS_STRICT` | *(unset)* | Set `1` to refuse the unverified NC OneMap fallback while their cert is expired |
 
 ## Recent Updates
+
+- **2026-12-03 (rentals parcels became verifiable: situs address, building
+  verdict, working map link)**: "These are just parcel listings — the
+  Google map link doesn't work; confirm there is a BUILDING, not raw
+  land." Every complaint measured true, and all three are fixed at the
+  same source: the county's own qPublic property card.
+  - **Why the links were dead**: 6 of 7 active troup rows carried their
+    PIN in the address column (`address='Parcel 0503C 014'` — a
+    `f"Parcel {…}"` placeholder the GA parser wrote when no street was
+    found), zero coordinates, and only the generic qPublic search page as
+    a gis_url. A PIN is not an address: nothing geocodes, nothing maps.
+  - **Parser fixes** (`ga_publicnotice.py`): the address placeholder is
+    gone (address stays EMPTY; qPublic fills the truth), and
+    `_GA_LABELED_PARCEL_RE` now matches Troup's **"Map and Parcel:"**
+    label and captures the THREE-group key — `0503C 014 003`, the county's
+    full map-parcel-lot. Two-group keys are only prefixes: Troup's search
+    answers 9–79 lots for them and the enricher (rightly) refuses — that
+    is why these rows sat unanswerable.
+  - **Reparse + dedupe** (`backfill_rentals.py`): full keys recovered from
+    each notice's own raw text (7 rows, e.g. `0503C 014` → `0503C 014
+    003`); same-parcel duplicates then become visible — #6348 was the same
+    Copeland property as #6324 posted under a notice-id key, archived
+    audited. `scraper/tmp/probe_troup*.log` keep the live contract.
+  - **Enricher extension** (`ga_gis_enrich.py`, all through the verified
+    record it already reaches): situs backfill (`Location Address` +
+    record/notice city + zip — never the MAILING address), `land_use` from
+    the tax `Class`, **`has_building`** verdict (1 = card lists
+    improvements, 0 = card says vacant/agricultural, NULL = silent — a
+    false 1 buys dirt, and a "Vacant" style row outvotes an R-code class),
+    coordinates from the key-free Census geocoder fetched **inside the
+    camoufox context** (GA-only matches count; the live service answers
+    ESRI-style **`coordinates.x/y` + `addressComponents`**, the docs
+    promise `geocode.x/y` + `address_components` — the parser reads both,
+    trusting either shape alone silently geocoded 0/7), city/zip
+    backfilled from the geocode's own components, and a working
+    `google_maps_url` — pin link when geocoded, full-address search
+    otherwise, a **county-scoped street search** when the notice names no
+    city, never a PIN search. **A state guard alone drifts**: measured
+    the same day, city-less "395 PINE HILL RD, GA" resolved to
+    Bainbridge — 60 mi from Troup — and poisoned that row's city/zip/pin;
+    every match is now vetoed unless the Census match's own zip/city maps
+    to the row's county via `geo_lookup`'s town/county index (unknown
+    place = unknown, never a contradiction).
+  - **Queue**: the needs predicate gained a rentals verifiability branch
+    (address usable + verdict present + map link present), gated on the
+    acreage already being settled and **capped at 2 attempts per row**
+    (`verify_attempts`) — settle-once doctrine holds: a record genuinely
+    silent about its situs stops re-paying browser sessions.
+  - **UI**: tiles show `🏠 Building` / `🚧 Raw land` beside the market-rent
+    stamp (detail page spells out the evidence + tax-card land use);
+    the detail page's Google Maps link now resolves for these rows.
+  - Troup's contract written up in `ga_county_summary.md` §8 (AppID=633,
+    three-group keys, card fields incl. the Sheriff's-Tax-Sale history).
+  - 14 new tests (pin-address shapes, situs/mailing separation, verdict
+    evidence order, notice-city parsing, map-link pin/search/county/never-
+    bare, census payload shapes + county-drift veto, queue eligibility +
+    mountains non-eligibility, attempt cap, reparse + duplicate collapse,
+    prose never a parcel); full suite **1,165 pass, 8 skipped**.
 
 - **2026-12-03 (rentals board hygiene + the test that billed us)**: Three
   shipped pieces (reap, revival, supply-aware ranking) and one hard lesson
