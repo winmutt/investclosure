@@ -345,6 +345,20 @@ class TestRentCastBudget:
         monkeypatch.setattr(config, "data_dir", tmp_path)
         monkeypatch.setattr(config, "RENTCAST_MONTHLY_BUDGET", 50)
 
+    @pytest.fixture(autouse=True)
+    def _no_network(self, monkeypatch):
+        """A free-plan meter is a hard boundary: no test may reach the
+        API. get_json imports curl_cffi lazily, so the wall goes on the
+        library attribute itself — any call that slipped past every guard
+        dies here loudly instead of billing us. (It earned its place: the
+        zero-budget test relied on an unset key to stop before HTTP, and
+        stopped doing so the day a real key landed in .env.)"""
+        def _boom(*args, **kwargs):
+            raise AssertionError(
+                "test attempted a REAL RentCast request — patch the "
+                "budget/key or stub curl_cffi.requests.get explicitly")
+        monkeypatch.setattr("curl_cffi.requests.get", _boom)
+
     def test_first_use_anchors_window(self, tmp_path):
         from datetime import date
         from scraper.rentcast import budget_status
@@ -404,6 +418,10 @@ class TestRentCastBudget:
             json.dumps({"window_start": "2026-11-22", "calls": 999}))
         from scraper.rentcast import budget_status
         assert budget_status()["remaining"] is None
+        # The gate that remains once the guard is off is the key check —
+        # patched EMPTY on purpose. An unset-key assumption would have
+        # shipped a live request the moment .env carried a real one.
+        monkeypatch.setattr(config, "RENTCAST_API_KEY", "")
         with pytest.raises(RentCastError):  # key error, not budget error
             get_json("/markets", {"zipCode": "30517"})
 
@@ -444,6 +462,111 @@ class TestRankQueue:
         # then -units tie, then zip: deterministic, no input-order leak.
         assert rank_queue(["a", "b"], zips, acs,
                           rent_min=800, rent_max=1200) == ["a", "b"]
+
+
+class TestInventoryBoost:
+    """Counties that POST the product screen first within their band."""
+
+    ZIPS = {"11111": {"counties": ["troup"], "mi_atl": 80},
+            "22222": {"counties": ["x"], "mi_atl": 5},
+            "33333": {"counties": ["troup"], "mi_atl": 90}}
+    ACS = {"11111": {"rent": 1000, "units": 900},   # in band, far
+           "22222": {"rent": 1000, "units": 9900},  # in band, thick, near
+           "33333": {"rent": 1500, "units": 900}}   # near-band, inventory
+
+    def test_inventory_wins_within_band_but_not_across_it(self):
+        from scraper.rent_market_scan import rank_queue
+        # Without the boost: thick+near 22222 beats far 11111.
+        plain = rank_queue(["11111", "22222", "33333"], self.ZIPS, self.ACS,
+                           rent_min=800, rent_max=1200)
+        assert plain == ["22222", "11111", "33333"]
+        # With it: the inventory county's in-band zip goes first, but the
+        # inventory near-band zip still stays behind both in-band zips —
+        # supply sharpens WHERE to look, ACS still says WHAT it rents for.
+        boosted = rank_queue(["11111", "22222", "33333"], self.ZIPS,
+                             self.ACS, rent_min=800, rent_max=1200,
+                             inventory=frozenset({"troup"}))
+        assert boosted == ["11111", "22222", "33333"]
+
+    def test_boost_covers_the_no_acs_tier(self):
+        from scraper.rent_market_scan import rank_queue
+        zips = {"a": {"counties": ["troup"], "mi_atl": 95},
+                "b": {"counties": ["x"], "mi_atl": 5}}
+        # both unknown to ACS: inventory-first even when farther
+        assert rank_queue(["a", "b"], zips, {}, rent_min=800,
+                          rent_max=1200) == ["b", "a"]
+        assert rank_queue(["a", "b"], zips, {}, rent_min=800,
+                          rent_max=1200,
+                          inventory=frozenset({"troup"})) == ["a", "b"]
+
+    def test_inventory_counties_reads_the_board(self, tmp_path, monkeypatch):
+        from scraper.db import _ensure_db, insert_property
+        from scraper import rent_scope
+        db = tmp_path / "inv.db"
+        conn = _ensure_db(db)
+
+        def add(county, status, reason, source="ga_tax_rentals"):
+            _, row = insert_property(
+                conn, source=source, source_listing_id=f"{county}{status}",
+                url=None, address=f"1 {county} St", city=None, county=county,
+                state="GA", zip_code=None, latitude=None, longitude=None,
+                price_cents=90000, property_type="tax_foreclosure",
+                acres=0.5, auction_date="2027-01-05")
+            if status == "archived":
+                conn.execute(
+                    "UPDATE properties SET status='archived', "
+                    "archive_reason=? WHERE id=?", (reason, row["id"]))
+            return row["id"]
+
+        add("Troup", "active", None)
+        add("Bibb", "archived", "auction_passed (sale 2026-12-01)")
+        add("Walker", "archived", "rent_screen_fail (zip 30750 fail)")
+        add("Fulton", "archived", "threshold_reap", source="zillow")
+        add("Bartow", "active", None, source="zillow")
+        conn.commit()
+        conn.close()
+        monkeypatch.setattr(config, "db_path", db)
+        monkeypatch.setattr(rent_scope, "load_markets",
+                            lambda: {"30046": {"verdict": "fail",
+                                               "counties": ["bibb"]}})
+        # active rentals + temporally-archived rentals ONLY: a passed sale
+        # still means the county posts the product; a verdict/threshold
+        # archive and every mountains source say nothing here. And a county
+        # the screen condemned stays out even with passed-sale supply —
+        # its answer is already paid for.
+        assert rent_scope.inventory_counties() == frozenset({"troup"})
+
+    def test_auction_passed_supply_boosts_an_endorsed_county(
+            self, tmp_path, monkeypatch):
+        from scraper.db import _ensure_db, insert_property
+        from scraper import rent_scope
+        db = tmp_path / "inv2.db"
+        conn = _ensure_db(db)
+        insert_property(conn, source="ga_tax_rentals",
+                        source_listing_id="b1", url=None, address="1 B St",
+                        city=None, county="Bibb", state="GA", zip_code=None,
+                        latitude=None, longitude=None, price_cents=90000,
+                        property_type="tax_foreclosure", acres=0.5,
+                        auction_date="2026-12-01")
+        conn.execute("UPDATE properties SET status='archived', "
+                     "archive_reason='auction_passed (sale 2026-12-01)'")
+        conn.commit()
+        conn.close()
+        monkeypatch.setattr(config, "db_path", db)
+        monkeypatch.setattr(rent_scope, "load_markets",
+                            lambda: {"31204": {"verdict": "pass",
+                                               "counties": ["bibb"]}})
+        # bibb sold 73 homes in December and PASSES the screen: its January
+        # zips are the single best place to spend the next window
+        assert rent_scope.inventory_counties() == frozenset({"bibb"})
+
+    def test_inventory_counties_degrades_to_empty(self, tmp_path,
+                                                  monkeypatch):
+        from scraper.rent_scope import inventory_counties
+        # a DB path with no schema: ranking must continue WITHOUT the boost,
+        # not crash and not pretend every county is unknown-but-first
+        monkeypatch.setattr(config, "db_path", tmp_path / "nothing.db")
+        assert inventory_counties() == frozenset()
 
 
 class TestScanBudgetStop:
@@ -512,3 +635,139 @@ class TestAcsFetch:
         with pytest.raises(RuntimeError, match="partial"):
             _validate("rent", {"3%02d" % i: 900 for i in range(50)},
                       (100, 5000), required=True)
+
+
+class TestRentalsHygiene:
+    """The board must show buyable sales, not sales that already happened
+    or counties the screen condemned — and never a county it never judged.
+    """
+
+    MARKETS = {
+        "30750": {"verdict": "fail", "counties": ["walker", "dade"],
+                  "rent": 2600},
+        "30046": {"verdict": "fail", "counties": ["gwinnett"], "rent": 2049},
+        "31204": {"verdict": "pass", "counties": ["bibb"], "rent": 1200},
+        "30680": {"verdict": "fail", "counties": ["barrow", "oconee"],
+                  "rent": 1895},
+        # oconee ALSO holds a pass zip: the best verdict endorses the county
+        "30115": {"verdict": "pass", "counties": ["oconee"], "rent": 950},
+    }
+
+    @staticmethod
+    def _row(conn, lid, county, auction, source="ga_tax_rentals", **kw):
+        from scraper.db import insert_property
+        base = dict(source=source, source_listing_id=lid, url=None,
+                    address=f"{lid} Main St", city=None, county=county,
+                    state="GA", zip_code=None, latitude=None, longitude=None,
+                    price_cents=90000, property_type="tax_foreclosure",
+                    acres=0.5, auction_date=auction)
+        base.update(kw)
+        _, row = insert_property(conn, **base)
+        return row["id"]
+
+    def _status(self, conn, rid):
+        r = conn.execute("SELECT status, archive_reason FROM properties"
+                         " WHERE id=?", (rid,)).fetchone()
+        return r["status"], r["archive_reason"]
+
+    def test_passed_sale_archives_endorsed_county_keeps_future_rows(
+            self, tmp_path):
+        from scraper.db import _ensure_db
+        from scraper.backfill_rentals import apply_rentals_hygiene
+        conn = _ensure_db(tmp_path / "h.db")
+        sold = self._row(conn, "sold", "Bibb", "2026-12-01")
+        upcoming = self._row(conn, "soon", "Bibb", "2027-01-05")
+        undated = self._row(conn, "free", "Troup", None)
+        stats = apply_rentals_hygiene(conn, today="2026-12-03",
+                                      markets=self.MARKETS)
+        assert stats["archived"] == 1
+        status, reason = self._status(conn, sold)
+        assert status == "archived" and reason.startswith("auction_passed")
+        # the audit trail carries it (dashboard History), system-actor
+        aud = conn.execute("SELECT actor, action FROM audit_log WHERE"
+                           " property_id=?", (sold,)).fetchall()
+        assert ("system", "archive") in [(a["actor"], a["action"]) for a in aud]
+        assert self._status(conn, upcoming)[0] == "active"
+        assert self._status(conn, undated)[0] == "active"
+        # idempotent: a second pass finds nothing new
+        assert apply_rentals_hygiene(conn, today="2026-12-03",
+                                     markets=self.MARKETS)["archived"] == 0
+
+    def test_screen_fail_counties_reaped_unknown_and_endorsed_kept(
+            self, tmp_path):
+        from scraper.db import _ensure_db
+        from scraper.backfill_rentals import apply_rentals_hygiene, fail_counties
+        fails = fail_counties(self.MARKETS)
+        assert "walker" in fails and "gwinnett" in fails
+        assert "oconee" not in fails   # one pass zip endorses the county
+        assert "hart" not in fails     # never screened = unknown = keep
+        conn = _ensure_db(tmp_path / "h2.db")
+        walker = self._row(conn, "w", "Walker", "2027-02-02")
+        gwin = self._row(conn, "g", "Gwinnett", None)
+        hart = self._row(conn, "h", "Hart", "2027-02-02")
+        oconee = self._row(conn, "o", "Oconee", "2027-02-02")
+        mtn = self._row(conn, "m", "Bibb", "2020-01-01",
+                        source="nc_publicnotice")
+        stats = apply_rentals_hygiene(conn, today="2026-12-03",
+                                      markets=self.MARKETS)
+        assert stats["archived"] == 2
+        s, r = self._status(conn, walker)
+        assert s == "archived" and r.startswith("rent_screen_fail")
+        assert "2,600" in r  # the evidence rides the reason
+        assert self._status(conn, gwin)[0] == "archived"
+        assert self._status(conn, hart)[0] == "active"
+        assert self._status(conn, oconee)[0] == "active"
+        assert self._status(conn, mtn)[0] == "active"  # mountains untouched
+        conn.close()
+
+    def test_adjourned_sale_revives_itself_on_a_live_relisting(self, tmp_path):
+        """GA tax sales adjourn and re-post; the auction_passed reap is
+        temporal, so a re-sighting with a FUTURE sale date revives the row.
+        Archives of any other reason never revive on a re-sighting."""
+        from datetime import date, timedelta
+        from scraper.db import _ensure_db, insert_property
+        from scraper.backfill_rentals import apply_rentals_hygiene
+        conn = _ensure_db(tmp_path / "h3.db")
+        past = (date.today() - timedelta(days=2)).isoformat()
+        future = (date.today() + timedelta(days=30)).isoformat()
+        rid = self._row(conn, "adj", "Bibb", past)
+        apply_rentals_hygiene(conn, markets=self.MARKETS)
+        assert self._status(conn, rid)[0] == "archived"
+
+        # county re-posts the sale at the next month's first Tuesday
+        insert_property(conn, source="ga_tax_rentals",
+                        source_listing_id="adj", url=None,
+                        address="adj Main St", city=None, county="Bibb",
+                        state="GA", zip_code=None, latitude=None,
+                        longitude=None, price_cents=90000,
+                        property_type="tax_foreclosure", acres=0.5,
+                        auction_date=future)
+        status, reason = self._status(conn, rid)
+        assert status == "active" and reason is None
+        aud = conn.execute("SELECT actor, action FROM audit_log"
+                           " WHERE property_id=? AND action='unarchive'",
+                           (rid,)).fetchall()
+        assert aud and aud[0]["actor"] == "system"
+
+        # re-sighting WITHOUT a live date keeps it archived
+        insert_property(conn, source="ga_tax_rentals",
+                        source_listing_id="adj", url=None,
+                        address="adj Main St", city=None, county="Bibb",
+                        state="GA", zip_code=None, latitude=None,
+                        longitude=None, price_cents=90000,
+                        property_type="tax_foreclosure", acres=0.5,
+                        auction_date=past)
+        assert self._status(conn, rid)[0] == "active"  # revived already;
+        # but a screen_fail archive must NOT revive on a live date:
+        walker = self._row(conn, "w2", "Walker", future)
+        apply_rentals_hygiene(conn, markets=self.MARKETS)
+        assert self._status(conn, walker)[0] == "archived"
+        insert_property(conn, source="ga_tax_rentals",
+                        source_listing_id="w2", url=None,
+                        address="w2 Main St", city=None, county="Walker",
+                        state="GA", zip_code=None, latitude=None,
+                        longitude=None, price_cents=90000,
+                        property_type="tax_foreclosure", acres=0.5,
+                        auction_date=future)
+        assert self._status(conn, walker)[0] == "archived"
+        conn.close()

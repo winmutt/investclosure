@@ -86,7 +86,8 @@ def _is_fresh(entry: dict, refresh_days: int) -> bool:
 
 
 def rank_key(zip_code: str, zips: Dict[str, dict], acs: Dict[str, dict],
-             rent_min: float, rent_max: float) -> tuple:
+             rent_min: float, rent_max: float,
+             inventory: Optional[frozenset] = None) -> tuple:
     """Queue order for a capped budget: best RentCast-ROI zip first.
 
     ACS median gross rent leads: in the target band (tier 0), in the ±20%
@@ -96,40 +97,53 @@ def rank_key(zip_code: str, zips: Dict[str, dict], acs: Dict[str, dict],
     a small in-band zip can still earn ``borderline`` (judge() downgrades
     thin evidence rather than failing it) and pull its county into scope,
     while a far-out-of-band market can only ever answer ``fail``.
+
+    ``inventory`` — county keys that have produced rentals product (the
+    board's active rows; see ``rent_scope.inventory_counties``) — ranks
+    FIRST within a band tier: a county demonstrably posting cheap sellable
+    homes makes every unscreened zip there worth a paid call, and measured
+    supply beats an ACS guess. It never promotes across bands — ACS says
+    what a market RENTS for; inventory only says where to look next.
     """
     entry = acs.get(zip_code) or {}
     rent = entry.get("rent")
     units = entry.get("units") or 0
-    mi = (zips.get(zip_code) or {}).get("mi_atl")
+    meta = zips.get(zip_code) or {}
+    mi = meta.get("mi_atl")
     mi = 999.0 if mi is None else float(mi)
+    stock = 0 if (inventory and any(str(c).lower() in inventory
+                                    for c in meta.get("counties") or [])) else 1
     if not rent:
-        return (6, 0, 0, 0, mi, zip_code)
+        return (6, stock, 0, 0, 0, mi, zip_code)
     in_band = rent_min <= rent <= rent_max
     near = 0.8 * rent_min <= rent <= 1.2 * rent_max
     band_tier = 0 if in_band else (1 if near else 2)
     thin = 0 < units < MIN_UNITS
     dist = (0 if in_band
             else min(abs(rent - rent_min), abs(rent - rent_max)))
-    return (band_tier, 1 if thin else 0, dist, -units, mi, zip_code)
+    return (band_tier, stock, 1 if thin else 0, dist, -units, mi, zip_code)
 
 
 def rank_queue(queued: List[str], zips: Dict[str, dict],
                acs: Dict[str, dict], *,
                rent_min: Optional[float] = None,
-               rent_max: Optional[float] = None) -> List[str]:
+               rent_max: Optional[float] = None,
+               inventory: Optional[frozenset] = None) -> List[str]:
     """Order the queue by :func:`rank_key` (band default from config)."""
     rent_min = (config.RENT_TARGET_MIN_RENT if rent_min is None
                 else rent_min)
     rent_max = (config.RENT_TARGET_MAX_RENT if rent_max is None
                 else rent_max)
     return sorted(queued,
-                  key=lambda z: rank_key(z, zips, acs, rent_min, rent_max))
+                  key=lambda z: rank_key(z, zips, acs, rent_min, rent_max,
+                                         inventory))
 
 
 def screen(zips: Dict[str, dict], existing: Dict[str, dict], *,
            refresh: bool, limit: Optional[int], only: Optional[set],
            only_county: Optional[str], refresh_days: int,
            on_progress, acs: Optional[Dict[str, dict]] = None,
+           inventory: Optional[frozenset] = None,
            ) -> Dict[str, dict]:
     """Fetch + judge each queued zip; ``on_progress`` checkpoints results.
 
@@ -148,7 +162,7 @@ def screen(zips: Dict[str, dict], existing: Dict[str, dict], *,
             continue
         queued.append(zip_code)
     if acs:
-        queued = rank_queue(queued, zips, acs)
+        queued = rank_queue(queued, zips, acs, inventory=inventory)
     stale = len(queued)
     if limit:
         queued = queued[:limit]
@@ -279,6 +293,12 @@ def main() -> int:
         logger.warning("no ACS ranks (%s) — queue stays alphabetical; run "
                        "python3 -m scraper.fetch_acs_ranks so the capped "
                        "budget goes to the best zips first", args.acs_path)
+    from .rent_scope import inventory_counties
+    inventory = inventory_counties()
+    if inventory:
+        print(f"supply boost: {len(inventory)} county(ies) with rentals "
+              f"inventory screened first within each ACS band: "
+              f"{', '.join(sorted(inventory))}")
 
     def checkpoint(done: int, total: int, zip_code: str, entry: dict) -> None:
         if done % 10 == 0 or done == total:
@@ -291,7 +311,8 @@ def main() -> int:
                      only=set((args.zips or "").split(",")) - {""},
                      only_county=(args.county or "").lower() or None,
                      refresh_days=args.refresh_days,
-                     on_progress=checkpoint, acs=acs or None)
+                     on_progress=checkpoint, acs=acs or None,
+                     inventory=inventory)
 
     _save_markets({
         "generated": date.today().isoformat(),

@@ -505,6 +505,23 @@ def _upsert_property(
             updates.append("last_updated = ?")
             values.append(today)
 
+        # The auction_passed reap is TEMPORAL, not geographic: when a
+        # re-sighting arrives with a still-future sale date, the county
+        # re-published the sale (GA tax sales adjourn to the following
+        # month and re-post) — the row is product again, and revival must
+        # not wait for a human. Archives of any OTHER reason (screen
+        # verdict, thresholds, elevation) stay archived: a re-sighting
+        # does not change what a county's screen said.
+        reactivated = (
+            (existing["status"] or "") == "archived"
+            and (existing["archive_reason"] or "").startswith(
+                "auction_passed")
+            and auction_date_new >= today
+        )
+        if reactivated:
+            updates.extend(["status = 'active'", "archived_at = NULL",
+                            "archived_by = NULL", "archive_reason = NULL"])
+
         # Detect initial_auction_date changes
         if initial_auction_date is not None:
             existing_initial = (existing["initial_auction_date"] or "").strip()
@@ -536,6 +553,13 @@ def _upsert_property(
             values,
         )
         conn.commit()
+        if reactivated:
+            log_audit(conn, actor="system", action="unarchive",
+                      property_id=existing["id"],
+                      reason=f"re-published with live auction date "
+                             f"{auction_date_new} after an auction_passed "
+                             f"reap ({existing['archive_reason']})",
+                      prev_status="archived")
         updated = conn.execute(
             "SELECT * FROM properties WHERE id=?", (existing["id"],)
         ).fetchone()

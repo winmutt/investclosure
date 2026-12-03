@@ -84,7 +84,8 @@ sed -n '1000,$p' scraper/tmp/debug.log 2>/dev/null || tail -50 scraper/tmp/debug
 | `scraper/backfill_radius.py` | CLI: report/apply the distance rule to existing rows (`--dry-run`, `--source`, `--radius`) |
 | `scraper/rentcast.py` | RentCast API client (`/markets` zip screen data, `/avm/rent` AVM) — curl_cffi code path, `RENTCAST_API_KEY`, 2 req/s, **monthly budget guard** (`data/rentcast_usage.json` ledger, `RENTCAST_MONTHLY_BUDGET`) |
 | `scraper/rent_market_scan.py` | CLI: screen GA zips near Atlanta for ~$1,000/mo small-home rents → `rent_markets.json` + `reports/rent_markets.md` (`--refresh`, `--county`, `--report-only`); walks the ACS-ranked queue and hard-stops at the monthly cap |
-| `scraper/rent_scope.py` | Rentals scrape-scope: RentCast-screened counties ∩ Atlanta radius; `county_rent()` stamps `market_rent_monthly` |
+| `scraper/rent_scope.py` | Rentals scrape-scope: RentCast-screened counties ∩ Atlanta radius; `county_rent()` stamps `market_rent_monthly`; `inventory_counties()` = the supply signal that boosts ranking (active + passed-sale rows, minus screen-failed counties) |
+| `scraper/backfill_rentals.py` | CLI: reap rentals rows that stopped being product — `auction_passed` (temporal, self-reviving) + `rent_screen_fail` (screen-condemned counties); `--dry-run`, audited, reversible |
 | `scraper/fetch_ga_zips.py` | Rebuilds `ga_zips.json` (GA zips + Census gazetteer centroids inside `RENT_RADIUS_MILES`) |
 | `scraper/fetch_acs_ranks.py` | Rebuilds `acs_zips.json` (free Census ACS median rent/income/units per ZCTA) — ranks the capped RentCast queue; api.census.gov needs a key now, so it uses the key-free data.census.gov backend with a garbage guard |
 | `scraper/county_radius_atlanta.json` / `scraper/ga_zips.json` / `scraper/acs_zips.json` / `scraper/rent_markets.json` | Committed rentals runtime data (county distances / zip universe / ACS ranks / market verdicts) |
@@ -186,6 +187,22 @@ runtime files + a **budget-capped** monthly screen:
    and also when the screen answered "nothing qualifies". `county_rent()`
    stamps each inserted row's `market_rent_monthly` (median of the county's
    qualifying zips) — shown on tiles and the detail page.
+6. `scraper/backfill_rentals.py` keeps the board honest — two measured
+   reaps, both audited and reversible: **`auction_passed`** (the sale date
+   is past — history, not inventory; TEMPORAL, so `db._upsert_property`
+   **re-activates the row itself** when the county re-posts the adjourned
+   sale with a live date; archives of any other reason never revive on a
+   re-sighting) and **`rent_screen_fail`** (every screened zip touching
+   the county said `fail`; unknown counties are never reaped, one
+   pass/borderline endorses). First pass 2026-12-03: 238 → **7 active**
+   (222 passed + 9 condemned, 7 troup borderline kept; snapshot
+   `data/backups/investclosure-pre-rentals-reap-20261203.db`).
+7. The next window's calls are ranked by ACS band **and supply**:
+   `rent_scope.inventory_counties()` (active + `auction_passed` rows,
+   screen-failed counties excluded — their answer is already paid for)
+   re-orders each band tier so zips touching counties that demonstrably
+   post the product screen first. Supply says WHERE to look; ACS still
+   says WHAT it rents for — the boost never crosses a band.
 
 **First screen (2026-11-27, 45 calls):** 4 pass / 6 borderline / 35 fail →
 9 counties in scope — **Bibb (Macon)** $1,195 rent vs $97k median sale
@@ -594,6 +611,14 @@ podman exec investclosure python3 -m scraper --status  # Run inside container
 - `data/` volume-mounted — persists across container restarts/rebuilds
 - Always `rm -rf /app/scraper/__pycache__` after editing `.py` files inside the container
 - Temporary files go in `scraper/tmp/` (not host `/tmp`)
+- **Long runs go in with `podman exec -d`, not a foreground `podman exec` the
+  harness may time out.** Killing the host-side `podman exec` client (a shell
+  timeout) does **not** stop the process inside the container — a timed-out
+  stage looked dead while it kept appending to its checkpoint, and re-launching
+  put two of the same stage on the same JSONL (2026-12-01). Check with
+  `pgrep -af "forest_report --stage"` before re-launching, and stop a duplicate
+  by PID. To be notified when a detached job ends, wait on its PID in a
+  background shell: `while kill -0 <pid> 2>/dev/null; do sleep 20; done`.
 - **All code updates must be followed by a commit and push.** This includes
   dependency changes — any `pip install` performed inside the container (e.g.
   `pdfplumber`, `pdfminer`, `pillow`) must also be added to `requirements.txt`
@@ -630,6 +655,54 @@ All paths configurable via env vars — **no hardcoded paths**:
 | `NCONEMAP_TLS_STRICT` | *(unset)* | Set `1` to refuse the unverified NC OneMap fallback while their cert is expired |
 
 ## Recent Updates
+
+- **2026-12-03 (rentals board hygiene + the test that billed us)**: Three
+  shipped pieces (reap, revival, supply-aware ranking) and one hard lesson
+  about free-plan meters.
+  - **The window is MONTHLY, not annual** — Nov 22 → Dec 22. The provider
+    reported 100% used while my ledger said 49/50: **the provider's meter
+    is authoritative** (it may count a retry my client saw as a failure).
+    `data/rentcast_usage.json` was pinned to 50 so the guard agrees, and
+    every call now refuses cleanly until Dec 22 (`remaining: 0` →
+    `BudgetExhausted` before key or network). No further calls this window.
+  - **The leak found**: `TestRentCastBudget::test_zero_budget_disables_the_
+    guard` turns the budget guard OFF and stopped before HTTP only because
+    the test environment had **no API key**. The day the key landed in
+    `/app/.env`, that test began firing a **real, billable**
+    `/markets?zipCode=30517` request every suite run. Fixed twice over:
+    the test now patches the key empty ON PURPOSE (the missing-key gate IS
+    what it asserts), and a module-`autouse` **network wall** replaces
+    `curl_cffi.requests.get` with an `AssertionError` — any rentals test
+    that slips past every guard dies loudly instead of billing us. Doctrine:
+    a unit test must be incapable of spending money.
+  - **Rentals hygiene reap** (`python3 -m scraper.backfill_rentals`,
+    `--dry-run` first): 238 active → **7**. 222 `auction_passed` (every
+    November sale date is past; bibb/barrow/gwinnett/hart/crawford/rabun/
+    washington all sold) + 9 `rent_screen_fail` (walker 6, gwinnett 2,
+    one no-date — counties where every screened zip said fail). The 7
+    troup borderline rows stay. Every archive went through
+    `db.archive_property` (231 audit rows, dashboard History), reversible
+    via the `archive_reason LIKE` pair; snapshot
+    `data/backups/investclosure-pre-rentals-reap-20261203.db`. Re-run
+    reports "nothing stale".
+  - **Revival hook** (`db._upsert_property`): GA tax sales adjourn and
+    re-post, so the `auction_passed` reap is temporal — a re-sighting
+    with `auction_date >= today` re-activates the row and logs a
+    `system unarchive` audit entry. The reason **prefix** is the scope:
+    `rent_screen_fail`, `threshold_reap`, HOA/elevation/radius archives
+    can never revive on a re-sighting (verified by test).
+  - **Supply-aware ranking**: `rent_scope.inventory_counties()` = counties
+    with active **or `auction_passed`-archived** rentals rows, minus
+    screen-condemned counties (their answer is already paid for).
+    `rank_key`/`rank_queue`/`screen` take it as a second tuple element —
+    first WITHIN an ACS band tier, never across one. Dec 22's queue now
+    leads `31008, 31030, 31217, 31211, 30635 …` (crawford/bibb/hart —
+    counties that demonstrably post the product) out of 378 unscreened
+    zips. DB unreadable → empty set, ranking degrades, never fatal.
+  - 15 new tests (hygiene scope + idempotence, revival reason-scope,
+    boost within/across bands + no-ACS tier, inventory board semantics +
+    condemned exclusion + graceful degradation); full suite
+    **1,151 pass, 8 skipped**.
 
 - **2026-11-27 (RentCast budget guard + first zip screen — 9 counties in
   scope)**: The plan is free-tier: **50 requests per monthly billing

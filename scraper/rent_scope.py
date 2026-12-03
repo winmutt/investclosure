@@ -34,7 +34,7 @@ import re
 from statistics import median
 from typing import Any, Dict, List, Optional
 
-from .config import config
+from .config import RENTAL_SOURCES, config
 
 logger = logging.getLogger(__name__)
 
@@ -141,6 +141,50 @@ def describe_scope() -> str:
     how = ("rentcast screen" if markets
            else "100-mi radius fallback (rentcast screen not run yet)")
     return f"{len(counties)} GA counties via {how}"
+
+
+def inventory_counties() -> frozenset:
+    """County keys that have produced rentals product — the demand-side
+    signal for where the next capped RentCast calls should go.
+
+    Active rows count; so do ``auction_passed`` archives — that reap is
+    temporal (the sale simply happened), and a county that posted 73 sellable
+    homes this cycle demonstrably posts the product every month. Rows
+    archived for any other reason (a screen verdict, a threshold) count
+    against nothing — and neither does any county the screen has already
+    condemned (every screened zip ``fail``): its supply is real but so is
+    its rent level, and re-screening it would spend the cap answering a
+    question that is answered. Reads the DB directly and degrades to
+    empty — the ranking works without it, the boost only sharpens it.
+    """
+    counties: set = set()
+    try:
+        import sqlite3
+
+        from .config import config
+        conn = sqlite3.connect(str(config.db_path))
+        conn.row_factory = sqlite3.Row
+        try:
+            placeholders = ",".join(["?"] * len(RENTAL_SOURCES))
+            rows = conn.execute(
+                f"SELECT DISTINCT county FROM properties"
+                f" WHERE source IN ({placeholders})"
+                f"   AND (status = 'active'"
+                f"        OR archive_reason LIKE 'auction_passed%')",
+                sorted(RENTAL_SOURCES)).fetchall()
+        finally:
+            conn.close()
+        counties = {county_key(r["county"]) for r in rows}
+    except Exception as e:  # missing DB, locked, schema — never fatal
+        logger.warning("inventory_counties unavailable (%s) — ranking "
+                       "without the supply boost", e)
+        return frozenset()
+    if counties:
+        # local import: backfill_rentals imports this module at top level
+        from .backfill_rentals import fail_counties
+        condemned = set(fail_counties(load_markets()))
+        counties -= condemned
+    return frozenset(counties)
 
 
 def county_rent(county: str) -> Optional[float]:
