@@ -150,6 +150,35 @@ _POST_SALE_PATTERNS = [
     r"foreclosure\s+of\s+equity",
 ]
 
+# "NOTICE OF FORECLOSURE OF RIGHT TO REDEEM PROPERTY AFTER TAX SALE"
+# (O.C.G.A. §§ 48-4-45/48-4-46) is NOT purchasable inventory: the property
+# was ALREADY sold at a prior sheriff tax sale, and this court action
+# forecloses the former owner's 12-month statutory redemption right.
+# Measured 2026-12-03: 6 of 6 active rentals rows (Troup) and 3 active
+# mountains rows (Rabun) were this notice type — the board advertised
+# already-sold houses as upcoming sales. A plain GA tax sale notice says
+# "sell ... the following described property", never "foreclose the right
+# to redeem", and the surviving-lien aside ("the right of redemption of
+# any taxing authority", in every mortgage notice) does not match either
+# pattern — measured over all 292 GA rows with stored notice text.
+_RIGHT_TO_REDEEM_PATTERNS = [
+    r"foreclos\w*\s+(?:of\s+)?(?:the\s+|all\s+|any\s+|their\s+|your\s+|its\s+)*"
+    r"right[s]?\s+(?:to\s+redeem|of\s+redemption)",
+    r"the\s+right\s+to\s+redeem\s+the\s+following\s+described\s+property",
+]
+
+
+def is_right_to_redeem(text: str) -> bool:
+    """True for the post-tax-sale redemption-foreclosure notice type.
+
+    Notices arrive with OCR line breaks inside the title ("FORECLOSURE |
+    OF RIGHT TO REDEEM | PROPERTY"), so whitespace is collapsed first.
+    """
+    if not text:
+        return False
+    flat = re.sub(r"\s+", " ", text.lower())
+    return any(re.search(p, flat) for p in _RIGHT_TO_REDEEM_PATTERNS)
+
 # Georgia mortgage/bank foreclosures use "Security Deed" + "Power of Sale"
 # (the GA equivalent of NC/TN's "deed of trust" / "substitute trustee"). The
 # shared MORTGAGE_FC_PATTERNS lacks these GA terms, so without them every
@@ -274,6 +303,10 @@ class GAPublicNoticeScraper(PublicNoticeScraper):
         if GAPublicNoticeScraper._is_quiet_title(low):
             return False
         if GAPublicNoticeScraper._is_post_sale(low):
+            return False
+        # A redemption-right foreclosure recites the old tax sale too —
+        # never let that read as an upcoming purchasable tax sale.
+        if is_right_to_redeem(text):
             return False
         # Deed-of-trust / power-of-sale language sinks the notice to the Mtg
         # tab (GA-aware) unless it carries STRONG tax-sale language (a real
@@ -783,6 +816,18 @@ class GAPublicNoticeScraper(PublicNoticeScraper):
                 url=f"{self.BASE_URL}/(S({session_id}))/Details.aspx?SID={session_id}&ID={pk_id}",
             )
             logger.info("Dropping post-sale proceeding %s", pk_id)
+            return []
+        if is_right_to_redeem(raw_text):
+            log_raw(
+                self.SOURCE_NAME, listing_id=record.get("sp_case") or pk_id,
+                county=record.get("county"), state="GA",
+                decision="dropped_right_to_redeem",
+                reason="foreclosure of a post-tax-sale redemption right — "
+                       "the property already sold; nothing to buy",
+                raw_text=raw_text,
+                url=f"{self.BASE_URL}/(S({session_id}))/Details.aspx?SID={session_id}&ID={pk_id}",
+            )
+            logger.info("Dropping right-to-redeem notice %s", pk_id)
             return []
         is_tax = self._is_tax_foreclosure(raw_text)
         is_mtg = self._is_mortgage_foreclosure(raw_text)

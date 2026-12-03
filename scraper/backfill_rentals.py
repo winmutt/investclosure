@@ -196,6 +196,34 @@ def reparse_parcels(conn, archive: bool = True,
     return stats
 
 
+def reap_right_to_redeem(conn, archive: bool = True) -> List[tuple]:
+    """Archive active GA rows whose notice forecloses a post-tax-sale
+    redemption right — the property was already sold at a prior sheriff
+    sale, so there is nothing to buy (user rule, 2026-12-03).
+
+    Scoped to every GA notice row, not just rentals: the same
+    right-to-redeem notices poisoned the mountains Tax tab too (3 active
+    Rabun rows measured). Never touches rows without stored notice text.
+    """
+    from .db import archive_property
+    from .ga_publicnotice import is_right_to_redeem
+
+    hits = []
+    rows = conn.execute(
+        "SELECT id, source, county, raw_source_text FROM properties"
+        " WHERE state='GA' AND status='active'"
+        " AND raw_source_text IS NOT NULL").fetchall()
+    for r in rows:
+        if is_right_to_redeem(r["raw_source_text"]):
+            hits.append((r["id"], r["source"], r["county"]))
+            if archive:
+                archive_property(
+                    conn, r["id"],
+                    reason="right_to_redeem (property already sold "
+                           "at tax sale)", archived_by="system")
+    return hits
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(
         description="Reap rentals rows that stopped being product "
@@ -217,6 +245,16 @@ def main() -> int:
             print(f"  #{pid}: {old!r} -> {new!r}")
         for pid, first in reparse["duplicates"]:
             print(f"  #{pid} duplicate of #{first}")
+    rtr = reap_right_to_redeem(conn, archive=not args.dry_run)
+    if rtr:
+        verb = "would archive" if args.dry_run else "archived"
+        print(f"right-to-redeem: {verb} {len(rtr)} GA row(s) — already-sold "
+              "properties, nothing to buy")
+        for pid, source, county in rtr:
+            print(f"  #{pid} {source} {county}")
+        print("reversible: UPDATE properties SET status='active', "
+              "archived_at=NULL, archive_reason=NULL WHERE "
+              "archive_reason LIKE 'right_to_redeem%'")
     stats = apply_rentals_hygiene(conn, archive=not args.dry_run)
     conn.close()
 

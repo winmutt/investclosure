@@ -85,7 +85,7 @@ sed -n '1000,$p' scraper/tmp/debug.log 2>/dev/null || tail -50 scraper/tmp/debug
 | `scraper/rentcast.py` | RentCast API client (`/markets` zip screen data, `/avm/rent` AVM) — curl_cffi code path, `RENTCAST_API_KEY`, 2 req/s, **monthly budget guard** (`data/rentcast_usage.json` ledger, `RENTCAST_MONTHLY_BUDGET`) |
 | `scraper/rent_market_scan.py` | CLI: screen GA zips near Atlanta for ~$1,000/mo small-home rents → `rent_markets.json` + `reports/rent_markets.md` (`--refresh`, `--county`, `--report-only`); walks the ACS-ranked queue and hard-stops at the monthly cap |
 | `scraper/rent_scope.py` | Rentals scrape-scope: RentCast-screened counties ∩ Atlanta radius; `county_rent()` stamps `market_rent_monthly`; `inventory_counties()` = the supply signal that boosts ranking (active + passed-sale rows, minus screen-failed counties) |
-| `scraper/backfill_rentals.py` | CLI: reap rentals rows that stopped being product — `auction_passed` (temporal, self-reviving) + `rent_screen_fail` (screen-condemned counties); `--dry-run`, audited, reversible |
+| `scraper/backfill_rentals.py` | CLI: reap rentals rows that stopped being product — `auction_passed` (temporal, self-reviving) + `rent_screen_fail` (screen-condemned counties) + `right_to_redeem` (GA notices for already-sold properties, all GA rows); `--dry-run`, audited, reversible |
 | `scraper/fetch_ga_zips.py` | Rebuilds `ga_zips.json` (GA zips + Census gazetteer centroids inside `RENT_RADIUS_MILES`) |
 | `scraper/fetch_acs_ranks.py` | Rebuilds `acs_zips.json` (free Census ACS median rent/income/units per ZCTA) — ranks the capped RentCast queue; api.census.gov needs a key now, so it uses the key-free data.census.gov backend with a garbage guard |
 | `scraper/county_radius_atlanta.json` / `scraper/ga_zips.json` / `scraper/acs_zips.json` / `scraper/rent_markets.json` | Committed rentals runtime data (county distances / zip universe / ACS ranks / market verdicts) |
@@ -655,6 +655,36 @@ All paths configurable via env vars — **no hardcoded paths**:
 | `NCONEMAP_TLS_STRICT` | *(unset)* | Set `1` to refuse the unverified NC OneMap fallback while their cert is expired |
 
 ## Recent Updates
+
+- **2026-12-03 (right-to-redeem notices removed — the board sells nothing
+  it cannot buy)**: "remove right to redeem since we cant buy them."
+  A GA **"NOTICE OF FORECLOSURE OF RIGHT TO REDEEM PROPERTY AFTER TAX
+  SALE"** (O.C.G.A. §§ 48-4-45/46) is a post-sale court action foreclosing
+  the former owner's 12-month redemption right — the property ALREADY
+  sold at a prior sheriff sale. It was every active rentals row (6 Troup)
+  and 3 active Rabun rows.
+  - `ga_publicnotice.is_right_to_redeem()` recognizes the type over
+    whitespace-collapsed OCR text (its title breaks lines: `FORECLOSURE |
+    OF RIGHT TO REDEEM | PROPERTY`). Both `_extract_detail` (own
+    `dropped_right_to_redeem` JSONL verdict) and `_is_tax_foreclosure`
+    refuse it, so `ga_publicnotice` AND `ga_tax_rentals` (which inherits
+    `_extract_detail`) stop ingesting it. False-positive guards measured
+    over all 292 GA rows: a real sale sells *the property*, never "the
+    right to redeem" it, and the surviving-lien aside "the right of
+    redemption of any taxing authority" (in every security-deed notice)
+    does not match.
+  - `backfill_rentals.reap_right_to_redeem()` archives existing matches —
+    scoped to ALL GA notice rows, not just rentals — reason
+    `right_to_redeem (property already sold at tax sale)`, audited,
+    reversible via that prefix. Applied: 9 archived, board → 0 active
+    rentals rows (honest: nothing purchasable remains), Rabun's 3 dropped
+    from the mountains Tax tab, re-run finds nothing.
+  - The enrichment work below still stands — it is what *revealed* the
+    type (the Troup tax cards all showed the Aug-2025 Sheriff's Tax Sale
+    that had already conveyed these parcels). 4 new tests; the 6 enriched
+    rows remain archived-and-verifiable for when the owners' redemption
+    windows end.
+
 
 - **2026-12-03 (rentals parcels became verifiable: situs address, building
   verdict, working map link)**: "These are just parcel listings — the

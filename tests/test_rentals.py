@@ -828,3 +828,76 @@ class TestParcelReparse:
         assert conn.execute("SELECT parcel_number FROM properties WHERE"
                             " id=?", (row["id"],)).fetchone()[0] is None
         conn.close()
+
+
+class TestRightToRedeem:
+    """"Foreclosure of right to redeem after tax sale" sells nothing —
+    the property was already sold at a prior sheriff sale (2026-12-03:
+    that was every active rentals row and three Rabun rows)."""
+
+    RTR = ("PUBLIC NOTICE\nNOTICE OF FORECLOSURE\nOF RIGHT TO REDEEM\n"
+           "PROPERTY AFTER TAX\nSALE | STATE OF GEORGIA, COUNTY OF TROUP | "
+           "The right to redeem the following described property, to wit: "
+           "Map and Parcel: 0503C 014 003")
+
+    def test_notice_type_recognized(self):
+        from scraper.ga_publicnotice import is_right_to_redeem
+        assert is_right_to_redeem(self.RTR)          # OCR line-wrapped title
+        assert is_right_to_redeem(
+            "NOTICE OF FORECLOSURE OF THE RIGHT OF REDEMPTION after tax "
+            "sale pursuant to O.C.G.A. 48-4-45")
+
+    def test_genuine_sales_and_boilerplate_never_match(self):
+        """A purchasable GA tax sale sells THE PROPERTY, never "the right
+        to redeem" it; and every security-deed notice recites "the right
+        of redemption of any taxing authority" as a surviving lien — that
+        aside must not drop a real sale (measured over all 292 GA rows)."""
+        from scraper.ga_publicnotice import is_right_to_redeem
+        assert not is_right_to_redeem(
+            "will sell to the highest bidder the following described "
+            "property for delinquent taxes, subject to the right of "
+            "redemption of any taxing authority")
+        assert not is_right_to_redeem(
+            "NOTICE OF SALE UNDER POWER ... default under Security Deed "
+            "... foreclosure will be had ... (c) the right of redemption "
+            "of any taxing authority; matters which would be disclosed")
+        assert not is_right_to_redeem("")
+        assert not is_right_to_redeem(None)
+
+    def test_tax_classifier_refuses_rtr(self):
+        """The RTR notice recites the old tax sale — the classifier must
+        not read that as an upcoming purchasable tax sale."""
+        from scraper.ga_publicnotice import GAPublicNoticeScraper as GA
+        assert not GA._is_tax_foreclosure(
+            self.RTR + " ... and the tax sale of the following described "
+            "property for delinquent taxes due")
+
+    def test_reap_archives_only_rtr_and_is_idempotent(self, tmp_path):
+        from scraper.db import _ensure_db, insert_property
+        from scraper.backfill_rentals import reap_right_to_redeem
+        conn = _ensure_db(tmp_path / "rtr.db")
+
+        def add(state, county, raw, lid):
+            _, row = insert_property(
+                conn, source="ga_tax_rentals", source_listing_id=lid,
+                url=None, address=None, city=None, county=county,
+                state=state, zip_code=None, latitude=None, longitude=None,
+                price_cents=0, acres=None, parcel_number=None,
+                raw_source_text=raw)
+            return row["id"]
+
+        rtr = add("GA", "Troup", self.RTR, "rtr")
+        real = add("GA", "Bibb", "will sell the following described "
+                                 "property for delinquent taxes", "real")
+        nc = add("NC", "Buncombe", self.RTR, "nc")   # other states untouched
+        hits = reap_right_to_redeem(conn)
+        assert [h[0] for h in hits] == [rtr]
+        row = conn.execute("SELECT status, archive_reason FROM properties"
+                           " WHERE id=?", (rtr,)).fetchone()
+        assert row["status"] == "archived"
+        assert row["archive_reason"].startswith("right_to_redeem")
+        for pid in (real, nc):
+            assert conn.execute("SELECT status FROM properties WHERE id=?"
+                                , (pid,)).fetchone()["status"] == "active"
+        assert reap_right_to_redeem(conn) == []     # nothing left to reap
+        conn.close()
