@@ -6,6 +6,13 @@
   "search_page_id": "4614",
   "search_url": "https://qpublic.schneidercorp.com/Application.aspx?AppID=635&LayerID=11218&PageTypeID=2&PageID=4614"
  },
+ "bibb": {
+  "app_id": "702",
+  "found": true,
+  "layer_id": "11410",
+  "search_page_id": "4866",
+  "search_url": "https://qpublic.schneidercorp.com/Application.aspx?AppID=702&LayerID=11410&PageTypeID=2&PageID=4866"
+ },
  "fannin": {
   "app_id": "714",
   "found": true,
@@ -19,6 +26,13 @@
   "layer_id": "11357",
   "search_page_id": "4736",
   "search_url": "https://qpublic.schneidercorp.com/Application.aspx?AppID=672&LayerID=11357&PageTypeID=2&PageID=4736"
+ },
+ "gwinnett": {
+  "app_id": "1282",
+  "found": true,
+  "layer_id": "43872",
+  "search_page_id": "16058",
+  "search_url": "https://qpublic.schneidercorp.com/Application.aspx?AppID=1282&LayerID=43872&PageTypeID=2&PageID=16058"
  },
  "white": {
   "app_id": "982",

@@ -1,5 +1,5 @@
 {
- "generated": "2026-11-27",
+ "generated": "2026-12-03",
  "screen": {
   "max_median_price": 250000,
   "min_rent_listings": 4,
@@ -54,6 +54,48 @@
    "sale_listings": 511,
    "verdict": "fail",
    "zip": "30014"
+  },
+  "30046": {
+   "average_price": 402584,
+   "average_rent_all": 2002,
+   "counties": [
+    "gwinnett"
+   ],
+   "fetched": "2026-12-03",
+   "gross_yield_pct": 6.6,
+   "median_price": 375000,
+   "median_rent_all": 1995,
+   "mi_atl": 26.5,
+   "rent": 2049,
+   "rent_basis": "3bd",
+   "rent_basis_listings": 101,
+   "rent_listings": 206,
+   "rent_listings_used": 101,
+   "rent_small_home": 2049,
+   "sale_listings": 218,
+   "verdict": "fail",
+   "zip": "30046"
+  },
+  "30116": {
+   "average_price": 479852,
+   "average_rent_all": 1809,
+   "counties": [
+    "carroll"
+   ],
+   "fetched": "2026-12-03",
+   "gross_yield_pct": 6.1,
+   "median_price": 338490,
+   "median_rent_all": 1699,
+   "mi_atl": 37.8,
+   "rent": 1725,
+   "rent_basis": "3bd",
+   "rent_basis_listings": 13,
+   "rent_listings": 24,
+   "rent_listings_used": 13,
+   "rent_small_home": 1725,
+   "sale_listings": 251,
+   "verdict": "fail",
+   "zip": "30116"
   },
   "30117": {
    "average_price": 494129,
@@ -453,6 +495,28 @@
    "verdict": "fail",
    "zip": "30512"
   },
+  "30513": {
+   "average_price": 781663,
+   "average_rent_all": 2813,
+   "counties": [
+    "fannin",
+    "gilmer"
+   ],
+   "fetched": "2026-12-03",
+   "gross_yield_pct": 4.6,
+   "median_price": 600000,
+   "median_rent_all": 2500,
+   "mi_atl": 73.8,
+   "rent": 2300,
+   "rent_basis": "3bd",
+   "rent_basis_listings": 15,
+   "rent_listings": 29,
+   "rent_listings_used": 15,
+   "rent_small_home": 2300,
+   "sale_listings": 712,
+   "verdict": "fail",
+   "zip": "30513"
+  },
   "30528": {
    "average_price": 330521,
    "average_rent_all": 1693,
@@ -791,6 +855,28 @@
    "sale_listings": 346,
    "verdict": "fail",
    "zip": "30741"
+  },
+  "30750": {
+   "average_price": 507843,
+   "average_rent_all": 2533,
+   "counties": [
+    "walker",
+    "dade"
+   ],
+   "fetched": "2026-12-03",
+   "gross_yield_pct": 8.7,
+   "median_price": 360000,
+   "median_rent_all": 2600,
+   "mi_atl": 99.6,
+   "rent": 2600,
+   "rent_basis": "3bd",
+   "rent_basis_listings": 2,
+   "rent_listings": 3,
+   "rent_listings_used": 2,
+   "rent_small_home": 2600,
+   "sale_listings": 47,
+   "verdict": "fail",
+   "zip": "30750"
   },
   "31024": {
    "average_price": 699255,
