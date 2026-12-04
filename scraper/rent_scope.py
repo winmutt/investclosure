@@ -16,14 +16,20 @@ distances and verdicts built by the fetch CLIs, evaluated at runtime):
       (pass/borderline/fail/no_data). Built by
       ``python3 -m scraper.rent_market_scan`` (monthly refresh)
 
-Precedence for the scrape scope (``target_counties()``):
+Precedence for the scrape scope (``target_counties()``), since 2026-12-04:
 
-  1. counties holding a ``pass``/``borderline`` zip — the RentCast answer;
-  2. no market file yet → every GA county whose NEAREST ground is inside
-     RENT_RADIUS_MILES (measured boundary only; an unmeasured county proves
-     *out*, never *in* — same rule as the mountains radius table);
-  3. neither file → empty scope. The scraper refuses to run rather than
+  1. every GA county whose NEAREST ground is inside RENT_RADIUS_MILES
+     (measured boundary only; an unmeasured county proves *out*, never
+     *in* — same rule as the mountains radius table);
+  2. no radius table → empty scope. The scraper refuses to run rather than
      silently walking all 159 GA counties.
+
+The RentCast screen no longer gates the scope. It answers a slowly
+unfolding, budget-capped sample (45 of 427 zips at first), and while it
+answered only 9 counties "may post", the board starved — an unscreened
+county is UNKNOWN, not unworthy. The screen still decides where the
+capped paid calls go (``rent_market_scan`` ranking) and what each row's
+market rent stamp says (``county_rent``).
 """
 from __future__ import annotations
 
@@ -111,36 +117,27 @@ def load_markets() -> Dict[str, dict]:
 def target_counties() -> List[str]:
     """Counties the rentals scraper should walk this run (sorted).
 
-    RentCast-screened counties when the scan has run — intersected with
-    the Atlanta radius so a stale markets file cannot drag in far GA
-    counties; otherwise the whole in-radius set as the fallback. Empty
-    only when both data files are missing (the caller must then refuse to
-    scrape, see ``describe_scope``).
+    Every GA county with measured ground inside RENT_RADIUS_MILES of
+    downtown Atlanta — the whole radius scrapes (policy decision
+    2026-12-04: "add all counties within the radius"). The RentCast
+    screen informs the rent stamp and the capped-call ranking, it does
+    not gate the scope. Empty only when the radius table is missing (the
+    caller must then refuse to scrape, see ``describe_scope``).
     """
-    markets = load_markets()
-    radius_set = set(in_radius_counties())
-    if markets:
-        counties = set()
-        for entry in markets.values():
-            if entry.get("verdict") in _SCOPING_VERDICTS:
-                for c in entry.get("counties") or []:
-                    counties.add(county_key(c))
-        if radius_set:
-            counties &= radius_set
-        return sorted(counties)
-    return sorted(radius_set)
+    return in_radius_counties()
 
 
 def describe_scope() -> str:
     """One-line human description for run output / logs."""
-    markets = load_markets()
     counties = target_counties()
     if not counties:
-        return ("NO SCOPE — run python3 -m scraper.fetch_ga_zips, "
-                "fetch_county_radius and rent_market_scan first")
-    how = ("rentcast screen" if markets
-           else "100-mi radius fallback (rentcast screen not run yet)")
-    return f"{len(counties)} GA counties via {how}"
+        return ("NO SCOPE — run python3 -m scraper.fetch_county_radius "
+                "(--states GA --origin 33.7540,-84.3905) first")
+    how = ("rent screen on for stamps"
+           if load_markets() else "no rent screen yet (stamps blank)")
+    return (f"{len(counties)} GA counties — every county inside "
+            f"{config.RENT_RADIUS_MILES:.0f} mi of downtown Atlanta"
+            f" ({how})")
 
 
 def inventory_counties() -> frozenset:

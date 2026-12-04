@@ -84,8 +84,8 @@ sed -n '1000,$p' scraper/tmp/debug.log 2>/dev/null || tail -50 scraper/tmp/debug
 | `scraper/backfill_radius.py` | CLI: report/apply the distance rule to existing rows (`--dry-run`, `--source`, `--radius`) |
 | `scraper/rentcast.py` | RentCast API client (`/markets` zip screen data, `/avm/rent` AVM) — curl_cffi code path, `RENTCAST_API_KEY`, 2 req/s, **monthly budget guard** (`data/rentcast_usage.json` ledger, `RENTCAST_MONTHLY_BUDGET`) |
 | `scraper/rent_market_scan.py` | CLI: screen GA zips near Atlanta for ~$1,000/mo small-home rents → `rent_markets.json` + `reports/rent_markets.md` (`--refresh`, `--county`, `--report-only`); walks the ACS-ranked queue and hard-stops at the monthly cap |
-| `scraper/rent_scope.py` | Rentals scrape-scope: RentCast-screened counties ∩ Atlanta radius; `county_rent()` stamps `market_rent_monthly`; `inventory_counties()` = the supply signal that boosts ranking (active + passed-sale rows, minus screen-failed counties) |
-| `scraper/backfill_rentals.py` | CLI: reap rentals rows that stopped being product — `auction_passed` (temporal, self-reviving) + `rent_screen_fail` (screen-condemned counties) + `right_to_redeem` (GA notices for already-sold properties, all GA rows); `--dry-run`, audited, reversible |
+| `scraper/rent_scope.py` | Rentals scrape-scope: **every GA county inside the Atlanta radius** (screen no longer gates scope, 2026-12-04); `county_rent()` stamps `market_rent_monthly`; `inventory_counties()` = the supply signal that boosts RentCast-call ranking (active + passed-sale rows, minus screen-failed counties — ranking only) |
+| `scraper/backfill_rentals.py` | CLI: reap rentals rows that stopped being product — `auction_passed` (temporal, self-reviving) + `right_to_redeem` (GA notices for already-sold properties, all GA rows); `rent_screen_fail` **retired 2026-12-04** (its archives are revived — the scope is the whole radius); `--dry-run`, audited, reversible |
 | `scraper/fetch_ga_zips.py` | Rebuilds `ga_zips.json` (GA zips + Census gazetteer centroids inside `RENT_RADIUS_MILES`) |
 | `scraper/fetch_acs_ranks.py` | Rebuilds `acs_zips.json` (free Census ACS median rent/income/units per ZCTA) — ranks the capped RentCast queue; api.census.gov needs a key now, so it uses the key-free data.census.gov backend with a garbage guard |
 | `scraper/county_radius_atlanta.json` / `scraper/ga_zips.json` / `scraper/acs_zips.json` / `scraper/rent_markets.json` | Committed rentals runtime data (county distances / zip universe / ACS ranks / market verdicts) |
@@ -139,7 +139,7 @@ per-state Tax/Mtg/Re category tabs (`property_category()`).
 | Vertical | Status | Scope | Qualification |
 |---|---|---|---|
 | **Mountains** | active | mountain counties (elevation ≥1700ft, within 250mi of Atlanta — the whole current product) | `MIN_ACRES` / `MAX_ACRES` / `MAX_PRICE` + elevation + office radius |
-| **Rentals** | active | GA tax sales within `RENT_RADIUS_MILES` (100mi) of downtown Atlanta, counties holding a RentCast-qualifying zip | small-home market rent ≈$800–1,200/mo + inexpensive sale market — **no elevation/acreage rules** |
+| **Rentals** | active | GA tax sales in **every county within `RENT_RADIUS_MILES` (100mi) of downtown Atlanta** (83 since 2026-12-04; the RentCast screen informs rent stamps + paid-call ranking, not scope) | small-home market rent ≈$800–1,200/mo + inexpensive sale market — **no elevation/acreage rules** |
 | **Beach** | **stub (UI only)** | ocean-front + lake-front counties (water-county map upcoming) | **minimum distance-to-water** — *no* acreage/elevation |
 
 - **Branding is UI-only.** The dashboard is branded **Mountains** (titles, sidebar brand, footer, auth realm, GIS viewer). Internal identifiers are **unchanged**: container/service `investclosure`, DB `data/investclosure.db`, `INVESTCLOSURE_*` env vars, `templates/investclosure/` + `static/investclosure/` dirs.
@@ -181,21 +181,25 @@ runtime files + a **budget-capped** monthly screen:
    listings, median sale ≤ `RENT_MAX_MEDIAN_PRICE`; **borderline** = ±20% band,
    thin evidence, or price under 1.4× cap; rural zips with no rental aggregates
    are **no_data** (honest — never a fake "fail").
-5. `scraper/rent_scope.py` answers `target_counties()`: screened counties ∩
-   radius; **fallback** to all in-radius counties while the scan hasn't run;
-   **empty** (the scraper refuses to walk GA) when neither data file exists —
-   and also when the screen answered "nothing qualifies". `county_rent()`
-   stamps each inserted row's `market_rent_monthly` (median of the county's
-   qualifying zips) — shown on tiles and the detail page.
-6. `scraper/backfill_rentals.py` keeps the board honest — two measured
-   reaps, both audited and reversible: **`auction_passed`** (the sale date
-   is past — history, not inventory; TEMPORAL, so `db._upsert_property`
+5. `scraper/rent_scope.py` answers `target_counties()`: **every GA county
+   whose measured ground sits inside `RENT_RADIUS_MILES`** (83 today) —
+   since 2026-12-04 the screen does NOT gate the scope, only the radius
+   does; **empty** (the scraper refuses to walk GA) when the radius table
+   is missing. `county_rent()` stamps each inserted row's
+   `market_rent_monthly` (median of the county's qualifying zips, blank
+   while unscreened) — shown on tiles and the detail page.
+6. `scraper/backfill_rentals.py` keeps the board honest — audited,
+   reversible reaps: **`auction_passed`** (the sale date is past —
+   history, not inventory; TEMPORAL, so `db._upsert_property`
    **re-activates the row itself** when the county re-posts the adjourned
    sale with a live date; archives of any other reason never revive on a
-   re-sighting) and **`rent_screen_fail`** (every screened zip touching
-   the county said `fail`; unknown counties are never reaped, one
-   pass/borderline endorses). First pass 2026-12-03: 238 → **7 active**
-   (222 passed + 9 condemned, 7 troup borderline kept; snapshot
+   re-sighting) and **`right_to_redeem`** (GA notices foreclosing a
+   post-tax-sale redemption right — the property already sold).
+   **`rent_screen_fail` is RETIRED 2026-12-04**: the scope became the
+   whole radius, so a county's verdict measures rent, it no longer
+   condemns rows; `revive_screen_fail_rows()` released the 9 archives
+   (measured: 4 Walker rows dated the Dec-28 sale were live product the
+   rule had buried). First pass 2026-12-03: 238 → 7 active (snapshot
    `data/backups/investclosure-pre-rentals-reap-20261203.db`).
 7. The next window's calls are ranked by ACS band **and supply**:
    `rent_scope.inventory_counties()` (active + `auction_passed` rows,
@@ -655,6 +659,38 @@ All paths configurable via env vars — **no hardcoded paths**:
 | `NCONEMAP_TLS_STRICT` | *(unset)* | Set `1` to refuse the unverified NC OneMap fallback while their cert is expired |
 
 ## Recent Updates
+
+- **2026-12-04 (rentals scope = the whole Atlanta radius; the screen no
+  longer gates scraping)**: "lets add all counties within the radius for
+  scraping." The screen had been answering 45 of 427 zips while deciding
+  which counties could post at all — 9 counties in scope, and the board
+  starved. Now `rent_scope.target_counties()` is **every GA county with
+  measured ground inside `RENT_RADIUS_MILES`** (83; the radius table
+  alone decides, missing table → refuse-to-run as before). The screen
+  keeps its paid jobs: ranking where the capped RentCast calls go
+  (`rent_market_scan` + `inventory_counties` supply boost — unchanged)
+  and the per-row `market_rent_monthly` stamp (blank while a county is
+  unscreened — unknown is never rendered as a verdict).
+  - **`rent_screen_fail` RETIRED**: a county's fail verdict measures
+    rent, it does not condemn rows. `find_stale` dropped that branch
+    (only `auction_passed` remains, plus the `right_to_redeem` reap);
+    `revive_screen_fail_rows()` releases the rule's archives (audited
+    `system unarchive`, idempotent) and is wired into
+    `python3 -m scraper.backfill_rentals`. Applied: 9 revived — **4 of
+    them Walker listings dated the Dec-28 tax sale**, live purchasable
+    product the rule had buried, plus 5 undated Walker/Gwinnett/Rockdale
+    postings. The revival hook in `db._upsert_property` stays scoped to
+    `auction_passed` (no new screen-fail archives can exist).
+  - `describe_scope()` / the `_get_target_counties` error text updated
+    to the radius-only doctrine; the RentCast scan's monthly queue is
+    untouched (its fail-county exclusion is about not re-paying a
+    question already answered).
+  - 83-county first run launched 2026-12-04; cron passes walk the whole
+    radius from now on. Scope + hygiene tests rewritten for the new
+    doctrine (whole-radius scope incl. fail counties; revived archives
+    re-judged honestly; right_to_redeem still never revives); full suite
+    **1,170 pass, 8 skipped**.
+
 
 - **2026-12-03 (right-to-redeem notices removed — the board sells nothing
   it cannot buy)**: "remove right to redeem since we cant buy them."

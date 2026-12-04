@@ -95,10 +95,13 @@ class TestRentCastScreen:
 
 
 class TestRentScope:
-    """County scope precedence + the county -> rent stamp."""
+    """County scope (the whole radius since 2026-12-04) + rent stamp."""
 
-    def test_screened_counties_with_radius_intersection(self, tmp_path,
-                                                        monkeypatch):
+    def test_scope_is_the_whole_radius_screen_or_no_screen(self, tmp_path,
+                                                           monkeypatch):
+        """The screen no longer gates the scope: every in-radius county
+        scrapes, fail-verdicted ones included. The radius table alone
+        decides, and a far county stays out even with a pass zip."""
         monkeypatch.setattr(rent_scope, "MARKETS_PATH", _markets_file(tmp_path, {
             "30517": {"verdict": "pass", "counties": ["jackson"],
                       "rent": 1000},
@@ -114,7 +117,7 @@ class TestRentScope:
             "GA/dooly": {"boundary_mi": 150, "measured": True},
         }))
         monkeypatch.setattr(config, "RENT_RADIUS_MILES", 100.0)
-        assert rent_scope.target_counties() == ["jackson", "white"]
+        assert rent_scope.target_counties() == ["cherokee", "jackson", "white"]
 
     def test_unmeasured_counties_cannot_prove_in(self, tmp_path, monkeypatch):
         monkeypatch.setattr(rent_scope, "MARKETS_PATH", str(tmp_path / "x"))
@@ -125,10 +128,10 @@ class TestRentScope:
         monkeypatch.setattr(config, "RENT_RADIUS_MILES", 100.0)
         assert rent_scope.target_counties() == ["jackson"]
 
-    def test_screened_everything_out_means_no_scope(self, tmp_path,
-                                                    monkeypatch):
-        """A run of fails must NOT fall back to the radius — the screen
-        answered, and its answer is "nothing here"."""
+    def test_screened_everything_out_still_scrapes_the_radius(
+            self, tmp_path, monkeypatch):
+        """A run of fails must NOT empty the scope — the screen measures
+        rent on a capped sample; it does not decide what may post."""
         monkeypatch.setattr(rent_scope, "MARKETS_PATH", _markets_file(tmp_path, {
             "30102": {"verdict": "fail", "counties": ["cherokee"]},
         }))
@@ -136,9 +139,9 @@ class TestRentScope:
             "GA/cherokee": {"boundary_mi": 35, "measured": True},
         }))
         monkeypatch.setattr(config, "RENT_RADIUS_MILES", 100.0)
-        assert rent_scope.target_counties() == []
+        assert rent_scope.target_counties() == ["cherokee"]
 
-    def test_no_files_means_no_scope(self, tmp_path, monkeypatch):
+    def test_no_radius_table_means_no_scope(self, tmp_path, monkeypatch):
         monkeypatch.setattr(rent_scope, "MARKETS_PATH", str(tmp_path / "a"))
         monkeypatch.setattr(rent_scope, "ATL_TABLE_PATH", str(tmp_path / "b"))
         assert rent_scope.target_counties() == []
@@ -670,7 +673,7 @@ class TestRentalsHygiene:
                          " WHERE id=?", (rid,)).fetchone()
         return r["status"], r["archive_reason"]
 
-    def test_passed_sale_archives_endorsed_county_keeps_future_rows(
+    def test_passed_sale_archives_future_rows_kept(
             self, tmp_path):
         from scraper.db import _ensure_db
         from scraper.backfill_rentals import apply_rentals_hygiene
@@ -678,8 +681,7 @@ class TestRentalsHygiene:
         sold = self._row(conn, "sold", "Bibb", "2026-12-01")
         upcoming = self._row(conn, "soon", "Bibb", "2027-01-05")
         undated = self._row(conn, "free", "Troup", None)
-        stats = apply_rentals_hygiene(conn, today="2026-12-03",
-                                      markets=self.MARKETS)
+        stats = apply_rentals_hygiene(conn, today="2026-12-03")
         assert stats["archived"] == 1
         status, reason = self._status(conn, sold)
         assert status == "archived" and reason.startswith("auction_passed")
@@ -690,34 +692,66 @@ class TestRentalsHygiene:
         assert self._status(conn, upcoming)[0] == "active"
         assert self._status(conn, undated)[0] == "active"
         # idempotent: a second pass finds nothing new
-        assert apply_rentals_hygiene(conn, today="2026-12-03",
-                                     markets=self.MARKETS)["archived"] == 0
+        assert apply_rentals_hygiene(conn, today="2026-12-03")["archived"] == 0
 
-    def test_screen_fail_counties_reaped_unknown_and_endorsed_kept(
+    def test_screen_fail_reap_retired_fail_counties_keep_scraping(
             self, tmp_path):
+        """2026-12-04: the scope became the whole Atlanta radius — a
+        county's fail verdict measures rent, it no longer reaps rows."""
         from scraper.db import _ensure_db
-        from scraper.backfill_rentals import apply_rentals_hygiene, fail_counties
+        from scraper.backfill_rentals import (apply_rentals_hygiene,
+                                              fail_counties)
         fails = fail_counties(self.MARKETS)
+        # fail_counties itself still answers (ranking excludes them)
         assert "walker" in fails and "gwinnett" in fails
         assert "oconee" not in fails   # one pass zip endorses the county
-        assert "hart" not in fails     # never screened = unknown = keep
+        assert "hart" not in fails     # never screened = unknown
         conn = _ensure_db(tmp_path / "h2.db")
         walker = self._row(conn, "w", "Walker", "2027-02-02")
         gwin = self._row(conn, "g", "Gwinnett", None)
-        hart = self._row(conn, "h", "Hart", "2027-02-02")
-        oconee = self._row(conn, "o", "Oconee", "2027-02-02")
+        sold = self._row(conn, "s", "Walker", "2020-01-01")
         mtn = self._row(conn, "m", "Bibb", "2020-01-01",
                         source="nc_publicnotice")
-        stats = apply_rentals_hygiene(conn, today="2026-12-03",
-                                      markets=self.MARKETS)
-        assert stats["archived"] == 2
-        s, r = self._status(conn, walker)
-        assert s == "archived" and r.startswith("rent_screen_fail")
-        assert "2,600" in r  # the evidence rides the reason
-        assert self._status(conn, gwin)[0] == "archived"
-        assert self._status(conn, hart)[0] == "active"
-        assert self._status(conn, oconee)[0] == "active"
+        stats = apply_rentals_hygiene(conn, today="2026-12-03")
+        # only the passed sale goes; a fail-county row is product again
+        assert stats["archived"] == 1
+        assert self._status(conn, walker)[0] == "active"
+        assert self._status(conn, gwin)[0] == "active"
+        assert self._status(conn, sold)[0] == "archived"
         assert self._status(conn, mtn)[0] == "active"  # mountains untouched
+        conn.close()
+
+    def test_screen_fail_archives_revive_once(self, tmp_path):
+        """The rule that archived them is retired — release those rows;
+        a passed date re-archives as the honest temporal reason."""
+        from scraper.db import _ensure_db
+        from scraper.backfill_rentals import (apply_rentals_hygiene,
+                                              revive_screen_fail_rows)
+        conn = _ensure_db(tmp_path / "h4.db")
+        live = self._row(conn, "lv", "Walker", "2027-02-02")
+        conn.execute("UPDATE properties SET status='archived',"
+                     " archive_reason='rent_screen_fail (zip 30750 fail)'"
+                     " WHERE id=?", (live,))
+        past = self._row(conn, "pt", "Gwinnett", "2026-11-02")
+        conn.execute("UPDATE properties SET status='archived',"
+                     " archive_reason='rent_screen_fail (zip 30041 fail)'"
+                     " WHERE id=?", (past,))
+        other = self._row(conn, "ot", "Fulton", "2027-02-02")
+        conn.execute("UPDATE properties SET status='archived',"
+                     " archive_reason='right_to_redeem (already sold)'"
+                     " WHERE id=?", (other,))
+        conn.commit()
+        revived = revive_screen_fail_rows(conn)
+        assert sorted(revived) == sorted([live, past])
+        assert self._status(conn, other)[0] == "archived"  # rule still live
+        # the re-run has nothing left to revive
+        assert revive_screen_fail_rows(conn) == []
+        # and the next hygiene pass keeps the live one, reaps the stale
+        stats = apply_rentals_hygiene(conn, today="2026-12-03")
+        assert stats["archived"] == 1
+        assert self._status(conn, live)[0] == "active"
+        s, r = self._status(conn, past)
+        assert s == "archived" and r.startswith("auction_passed")
         conn.close()
 
     def test_adjourned_sale_revives_itself_on_a_live_relisting(self, tmp_path):
@@ -731,7 +765,7 @@ class TestRentalsHygiene:
         past = (date.today() - timedelta(days=2)).isoformat()
         future = (date.today() + timedelta(days=30)).isoformat()
         rid = self._row(conn, "adj", "Bibb", past)
-        apply_rentals_hygiene(conn, markets=self.MARKETS)
+        apply_rentals_hygiene(conn)
         assert self._status(conn, rid)[0] == "archived"
 
         # county re-posts the sale at the next month's first Tuesday
@@ -757,19 +791,22 @@ class TestRentalsHygiene:
                         longitude=None, price_cents=90000,
                         property_type="tax_foreclosure", acres=0.5,
                         auction_date=past)
-        assert self._status(conn, rid)[0] == "active"  # revived already;
-        # but a screen_fail archive must NOT revive on a live date:
-        walker = self._row(conn, "w2", "Walker", future)
-        apply_rentals_hygiene(conn, markets=self.MARKETS)
-        assert self._status(conn, walker)[0] == "archived"
+        assert self._status(conn, rid)[0] == "active"  # revived already
+        # but a right_to_redeem archive must NOT revive on a live date —
+        # that rule is not temporal: the property still is already sold.
+        rtr = self._row(conn, "r2", "Troup", past)
+        conn.execute("UPDATE properties SET status='archived',"
+                     " archive_reason='right_to_redeem (already sold)'"
+                     " WHERE id=?", (rtr,))
+        conn.commit()
         insert_property(conn, source="ga_tax_rentals",
-                        source_listing_id="w2", url=None,
-                        address="w2 Main St", city=None, county="Walker",
+                        source_listing_id="r2", url=None,
+                        address="r2 Main St", city=None, county="Troup",
                         state="GA", zip_code=None, latitude=None,
                         longitude=None, price_cents=90000,
                         property_type="tax_foreclosure", acres=0.5,
                         auction_date=future)
-        assert self._status(conn, walker)[0] == "archived"
+        assert self._status(conn, rtr)[0] == "archived"
         conn.close()
 
 

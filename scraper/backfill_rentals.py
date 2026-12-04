@@ -1,19 +1,25 @@
 """Rentals inventory hygiene — reap rows that stopped being product.
 
 The rentals board answers "what can I BUY at a tax sale that RENTS for
-~$1,000/mo?". Two ways a row stops qualifying, both measured, not
-assumed:
+~$1,000/mo?". One way a row stops qualifying, measured not assumed:
 
 * **auction_passed** — the sale date is in the past: the auction
   happened, the row is history, not inventory. This reap is TEMPORAL and
   self-reversing: Georgia tax sales adjourn and re-post, and the next
   re-sighting with a live auction date re-activates the row by itself
   (see the reactivation hook in ``db._upsert_property``).
-* **rent_screen_fail** — the RentCast screen judged the row's county
-  ``fail`` (every screened zip touching it said so). A county with no
-  screened zip is UNKNOWN, and unknown never archives — same doctrine as
-  the missing radius table. A county with one pass/borderline zip is
-  endorsed and untouched.
+* **right_to_redeem** — the notice forecloses a post-tax-sale redemption
+  right; the property already sold, nothing to buy (see
+  ``ga_publicnotice.is_right_to_redeem``). Not temporal — a re-sighting
+  of the same notice stays archived.
+
+**RETIRED 2026-12-04 — rent_screen_fail.** The scrape scope became "every
+county inside the Atlanta radius" (user decision), so a county's fail
+verdict no longer condemns its rows: the screen measures rent, it does
+not decide what may post. :func:`revive_screen_fail_rows` releases the
+archives that rule left behind; the reason is never written again (the
+revival hook in ``db._upsert_property`` stays scoped to
+``auction_passed`` because no new such archive can exist).
 
 Every archive goes through :func:`db.archive_property` (audit entry,
 dashboard History), reversible like the radius/elevation reaps::
@@ -21,16 +27,11 @@ dashboard History), reversible like the radius/elevation reaps::
     UPDATE properties SET status='active', archived_at=NULL,
                           archive_reason=NULL
     WHERE archive_reason LIKE 'auction_passed%'
-       OR archive_reason LIKE 'rent_screen_fail%'
 
 Usage (container)::
 
     python3 -m scraper.backfill_rentals --dry-run   # report only
     python3 -m scraper.backfill_rentals             # apply
-
-Fresh verdicts are cached by ``rent_market_scan``; screening more zips
-can only turn UNKNOWN counties into verdicts, never resurrect this reap
-without the un-archive above.
 """
 from __future__ import annotations
 
@@ -42,7 +43,7 @@ from datetime import date
 from typing import Dict, List, Optional, Tuple
 
 from .config import RENTAL_SOURCES
-from .rent_scope import county_key, load_markets
+from .rent_scope import county_key
 
 logger = logging.getLogger(__name__)
 
@@ -67,21 +68,16 @@ def fail_counties(markets: Dict[str, dict]) -> Dict[str, dict]:
             for key, (v, z, e) in best.items() if v == "fail"}
 
 
-def find_stale(conn, today: Optional[str] = None,
-               markets: Optional[Dict[str, dict]] = None,
-               ) -> List[Tuple[int, str]]:
-    """(id, reason) for active rentals rows that are no longer product.
+def find_stale(conn, today: Optional[str] = None) -> List[Tuple[int, str]]:
+    """(id, reason) for active rentals rows whose auction date has passed.
 
-    A passed sale is the stronger fact, so it wins the reason when both
-    apply — the archive reads as the plain truth for the row.
+    The only reap left: the scope is the whole Atlanta radius now, so a
+    county's screen verdict no longer reaps its rows (see module doc).
     """
     today = today or date.today().isoformat()
-    if markets is None:
-        markets = load_markets()
-    fails = fail_counties(markets)
     placeholders = ",".join(["?"] * len(RENTAL_SOURCES))
     rows = conn.execute(
-        f"SELECT id, county, auction_date FROM properties"
+        f"SELECT id, auction_date FROM properties"
         f" WHERE status = 'active' AND source IN ({placeholders})",
         sorted(RENTAL_SOURCES)).fetchall()
     hits: List[Tuple[int, str]] = []
@@ -89,25 +85,13 @@ def find_stale(conn, today: Optional[str] = None,
         auction = str(row["auction_date"] or "").strip()
         if auction and auction < today:
             hits.append((row["id"], f"auction_passed (sale {auction})"))
-            continue
-        evidence = fails.get(county_key(row["county"]))
-        if evidence:
-            entry = evidence["entry"]
-            rent = entry.get("rent")
-            if rent:
-                reason = (f"rent_screen_fail (zip {evidence['zip']}: "
-                          f"${rent:,.0f}/mo small-home rent)")
-            else:
-                reason = f"rent_screen_fail (zip {evidence['zip']} fail)"
-            hits.append((row["id"], reason))
     return hits
 
 
 def apply_rentals_hygiene(conn, archive: bool = True,
-                          today: Optional[str] = None,
-                          markets: Optional[Dict[str, dict]] = None) -> dict:
+                          today: Optional[str] = None) -> dict:
     """Reap (or report) the stale rentals rows. Returns counters."""
-    hits = find_stale(conn, today=today, markets=markets)
+    hits = find_stale(conn, today=today)
     stats = {"checked": True, "stale": len(hits), "archived": 0,
              "by_reason": {}}
     for _, reason in hits:
@@ -127,6 +111,37 @@ def apply_rentals_hygiene(conn, archive: bool = True,
     logger.info("rentals hygiene: archived %d row(s): %s",
                 stats["archived"], stats["by_reason"])
     return stats
+
+
+def revive_screen_fail_rows(conn, archive: bool = True) -> List[int]:
+    """Release the retired ``rent_screen_fail`` archives (2026-12-04).
+
+    The scrape scope became the whole Atlanta radius, so a county's
+    screen verdict lost the power to condemn its rows. Rows archived
+    under that reason revive and are re-judged by the very next hygiene
+    pass: a passed sale date re-archives them as ``auction_passed`` (the
+    honest temporal reason), a live one returns to the board. Audited via
+    ``db.unarchive_property``; idempotent.
+    """
+    from .db import unarchive_property
+
+    rows = conn.execute(
+        "SELECT id FROM properties WHERE status='archived'"
+        " AND archive_reason LIKE 'rent_screen_fail%'").fetchall()
+    revived = []
+    for r in rows:
+        if not archive:
+            revived.append(r["id"])
+            continue
+        if unarchive_property(
+                conn, r["id"],
+                "screen-fail reap retired — scope is the whole radius",
+                restored_by="system"):
+            revived.append(r["id"])
+    if revived:
+        logger.info("revived %d rent_screen_fail row(s) — the rule is "
+                    "retired", len(revived))
+    return revived
 
 
 def _norm_parcel(value: Optional[str]) -> str:
@@ -255,6 +270,10 @@ def main() -> int:
         print("reversible: UPDATE properties SET status='active', "
               "archived_at=NULL, archive_reason=NULL WHERE "
               "archive_reason LIKE 'right_to_redeem%'")
+    revived = revive_screen_fail_rows(conn, archive=not args.dry_run)
+    if revived:
+        verb = "would revive" if args.dry_run else "revived"
+        print(f"screen-fail reap retired: {verb} #{', #'.join(str(i) for i in revived)}")
     stats = apply_rentals_hygiene(conn, archive=not args.dry_run)
     conn.close()
 
@@ -267,8 +286,7 @@ def main() -> int:
     if not args.dry_run:
         print("reversible: UPDATE properties SET status='active', "
               "archived_at=NULL, archive_reason=NULL WHERE "
-              "archive_reason LIKE 'auction_passed%' OR "
-              "archive_reason LIKE 'rent_screen_fail%'")
+              "archive_reason LIKE 'auction_passed%'")
     return 0
 
 

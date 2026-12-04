@@ -492,7 +492,7 @@ def run_scraper(conn: sqlite3.Connection, scraper_name: str, scraper_class,
     # (USGS boundary table), so a pin-less notice row in a county that is
     # entirely out of range does not survive. Runs after elevation because a
     # fresh GIS match is what supplies most coordinates. Rentals rows carry
-    # their own scope (RentCast-screened GA counties near Atlanta — see
+    # their own scope (every GA county inside the Atlanta radius — see
     # rent_scope), so the office-radius reap must not touch them.
     if scraper_name in RENTAL_SOURCES:
         logger.info("office-radius rule skipped for %s (rentals vertical)",

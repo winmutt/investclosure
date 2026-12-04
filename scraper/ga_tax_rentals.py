@@ -1,10 +1,11 @@
 """GA tax-sale RENTALS scraper — georgiapublicnotice.com, rentals vertical.
 
 The rentals product: inexpensive single-family homes bought at Georgia
-delinquent-tax sheriff sales, in small towns within
-``config.RENT_RADIUS_MILES`` of downtown Atlanta whose RentCast market data
-shows a small house renting near $1,000/month (lower-middle-income rural
-markets). Rows land on the **Rentals** vertical (``config.RENTAL_SOURCES``)
+delinquent-tax sheriff sales in small towns within
+``config.RENT_RADIUS_MILES`` of downtown Atlanta — every county in that
+circle scrapes, and the RentCast screen measures which of them rent a
+small house near $1,000/month (stamped per row where screened). Rows
+land on the **Rentals** vertical (``config.RENTAL_SOURCES``)
 and are EXEMPT from the mountains parcel rules — no elevation, no
 MIN_ACRES, no office-radius reap (see run.py's hook guard).
 
@@ -12,16 +13,17 @@ It rides the proven GA machinery (:class:`GAPublicNoticeScraper`): the
 "Public Notice" ASP.NET grid per county, the Turnstile detail gate, the
 bundled tax-sale per-parcel splitter. Three things change:
 
-  * scope — counties come from the RentCast zip screen
-    (:func:`scraper.rent_scope.target_counties`), not the mountain list;
+  * scope — every GA county inside the Atlanta radius
+    (:func:`scraper.rent_scope.target_counties`), not the mountain list
+    and (since 2026-12-04) not gated by the zip screen either;
   * category — "Tax Sales" only (no sheriff/security-deed mortgage sales);
   * classification — ``_is_mortgage_foreclosure`` is pinned False, so a
     bank power-of-sale notice drops as non-foreclosure instead of being
     kept for the Mtg tab, and every kept row is a tax sale.
 
 Each row is stamped with ``market_rent_monthly`` — the county's screened
-small-home rent — so tiles and the detail page show the rent thesis next
-to the price. GA tax sales are held the first Tuesday of each month and
+small-home rent, blank while the county is unscreened — so tiles and the
+detail page show the rent thesis next to the price where it is known. GA tax sales are held the first Tuesday of each month and
 notices publish a few weeks ahead, so the twice-daily cron cadence of the
 GA base scraper is already right here.
 """
@@ -57,19 +59,21 @@ class GATaxRentalsScraper(GAPublicNoticeScraper):
         return GA_RENTAL_CATEGORIES
 
     def _get_target_counties(self) -> Set[str]:
-        """GA counties holding a RentCast-qualifying zip (see rent_scope).
+        """Every GA county inside the Atlanta radius (see rent_scope).
 
-        Empty scope is a data gap, not a quiet night: it means the fetch
-        CLIs (fetch_ga_zips / fetch_county_radius / rent_market_scan) have
-        not run, so say so loudly rather than pretending GA is calm.
+        The RentCast screen informs rent stamps and paid-call ranking,
+        not this scope (2026-12-04). Empty scope is a data gap, not a
+        quiet night: it means ``fetch_county_radius`` has not produced
+        ``county_radius_atlanta.json``, so say so loudly rather than
+        pretending GA is calm.
         """
         counties = rent_scope.target_counties()
         if not counties:
             logger.error(
                 "ga_tax_rentals has no county scope — %s. Run "
-                "python3 -m scraper.rent_market_scan (needs "
-                "RENTCAST_API_KEY), or the fetch CLIs listed in "
-                "scraper/rent_scope.py.", rent_scope.describe_scope())
+                "python3 -m scraper.fetch_county_radius --states GA "
+                "--origin 33.7540,-84.3905 (see scraper/rent_scope.py).",
+                rent_scope.describe_scope())
         return set(counties)
 
     # ---- tax-only policy -----------------------------------------------------
