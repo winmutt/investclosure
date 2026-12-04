@@ -198,8 +198,11 @@ runtime files + a **budget-capped** monthly screen:
    **`rent_screen_fail` is RETIRED 2026-12-04**: the scope became the
    whole radius, so a county's verdict measures rent, it no longer
    condemns rows; `revive_screen_fail_rows()` released the 9 archives
-   (measured: 4 Walker rows dated the Dec-28 sale were live product the
-   rule had buried). First pass 2026-12-03: 238 → 7 active (snapshot
+   and `run_pipeline` re-judges them in the right ORDER (revive → reap:
+   re-checking them showed all 9 were themselves right-to-redeem
+   notices — their "auction" dates were redemption deadlines the old
+   parser misread, so the board gained nothing but the doctrine gained
+   an ordering test). First pass 2026-12-03: 238 → 7 active (snapshot
    `data/backups/investclosure-pre-rentals-reap-20261203.db`).
 7. The next window's calls are ranked by ACS band **and supply**:
    `rent_scope.inventory_counties()` (active + `auction_passed` rows,
@@ -675,21 +678,32 @@ All paths configurable via env vars — **no hardcoded paths**:
     rent, it does not condemn rows. `find_stale` dropped that branch
     (only `auction_passed` remains, plus the `right_to_redeem` reap);
     `revive_screen_fail_rows()` releases the rule's archives (audited
-    `system unarchive`, idempotent) and is wired into
-    `python3 -m scraper.backfill_rentals`. Applied: 9 revived — **4 of
-    them Walker listings dated the Dec-28 tax sale**, live purchasable
-    product the rule had buried, plus 5 undated Walker/Gwinnett/Rockdale
-    postings. The revival hook in `db._upsert_property` stays scoped to
+    `system unarchive`, idempotent). `run_pipeline()` runs the CLI
+    steps in the one correct order — reparse → REVIVE → re-judge: the
+    first live run revived 9 rows that the revive-last order had never
+    re-checked, and all 9 were themselves right-to-redeem notices
+    (their "auction" dates were redemption deadlines the pre-fix
+    parser misread) — re-archived honestly: 8 RTR + 1 same-parcel
+    duplicate the recovered full keys exposed. A pipeline-order test
+    pins it. The revival hook in `db._upsert_property` stays scoped to
     `auction_passed` (no new screen-fail archives can exist).
   - `describe_scope()` / the `_get_target_counties` error text updated
     to the radius-only doctrine; the RentCast scan's monthly queue is
     untouched (its fail-county exclusion is about not re-paying a
     question already answered).
-  - 83-county first run launched 2026-12-04; cron passes walk the whole
-    radius from now on. Scope + hygiene tests rewritten for the new
-    doctrine (whole-radius scope incl. fail counties; revived archives
-    re-judged honestly; right_to_redeem still never revives); full suite
-    **1,170 pass, 8 skipped**.
+  - **83-county first run 2026-12-04: harvested 0 new, correctly.** The
+    whole radius's GA grid carried 49 detail candidates, every one a
+    right-to-redeem, quiet-title, or tax-deed-redemption notice — the
+    redemption-foreclosure sweep counties run after selling at the last
+    tax sale. They are now dropped at the gate (their dates are
+    redemption deadlines, not buyable sales), so the board honestly
+    shows nothing rather than unsellable houses. Cron walks the whole
+    radius twice daily; first-Tuesday sale notices publish a few weeks
+    ahead, so the December/January cycles should bring real inventory.
+    Scope + hygiene tests rewritten for the new doctrine (whole-radius
+    scope incl. fail counties; revive-then-re-judge pipeline order;
+    right_to_redeem never revives); full suite **1,171 pass, 8
+    skipped**.
 
 
 - **2026-12-03 (right-to-redeem notices removed — the board sells nothing

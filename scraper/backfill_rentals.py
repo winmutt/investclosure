@@ -239,10 +239,28 @@ def reap_right_to_redeem(conn, archive: bool = True) -> List[tuple]:
     return hits
 
 
+def run_pipeline(conn, archive: bool = True) -> Dict[str, object]:
+    """Run every rentals maintenance step in its one correct order.
+
+    REVIVE FIRST, then re-judge: the screen-fail rule was retired, so its
+    archives re-enter the board precisely to be evaluated by the rules
+    that survive. Reaping before reviving left nine right-to-redeem rows
+    resurrected-but-never-rechecked (measured 2026-12-04: the whole
+    revived Walker/Gwinnett/Rockdale set was RTR notices — their
+    "auction" dates were redemption deadlines the old parser misread).
+    """
+    out: Dict[str, object] = {}
+    out["reparse"] = reparse_parcels(conn, archive=archive)
+    out["revived"] = revive_screen_fail_rows(conn, archive=archive)
+    out["right_to_redeem"] = reap_right_to_redeem(conn, archive=archive)
+    out["hygiene"] = apply_rentals_hygiene(conn, archive=archive)
+    return out
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(
         description="Reap rentals rows that stopped being product "
-                    "(passed auctions, screen-failed counties).")
+                    "(passed auctions, right-to-redeem notices).")
     parser.add_argument("--dry-run", action="store_true",
                         help="report what would be archived, change nothing")
     args = parser.parse_args()
@@ -252,7 +270,11 @@ def main() -> int:
                                "%(message)s")
     from .db import _ensure_db
     conn = _ensure_db()
-    reparse = reparse_parcels(conn, archive=not args.dry_run)
+    res = run_pipeline(conn, archive=not args.dry_run)
+    reparse = res["reparse"]
+    revived = res["revived"]
+    rtr = res["right_to_redeem"]
+    stats = res["hygiene"]
     if reparse["recovered"] or reparse["duplicates"]:
         print(f"parcel reparse: {len(reparse['recovered'])} full key(s) "
               f"recovered, {len(reparse['duplicates'])} duplicate(s)")
@@ -260,7 +282,10 @@ def main() -> int:
             print(f"  #{pid}: {old!r} -> {new!r}")
         for pid, first in reparse["duplicates"]:
             print(f"  #{pid} duplicate of #{first}")
-    rtr = reap_right_to_redeem(conn, archive=not args.dry_run)
+    if revived:
+        verb = "would revive" if args.dry_run else "revived"
+        print(f"screen-fail reap retired: {verb} "
+              f"#{', #'.join(str(i) for i in revived)}")
     if rtr:
         verb = "would archive" if args.dry_run else "archived"
         print(f"right-to-redeem: {verb} {len(rtr)} GA row(s) — already-sold "
@@ -270,11 +295,6 @@ def main() -> int:
         print("reversible: UPDATE properties SET status='active', "
               "archived_at=NULL, archive_reason=NULL WHERE "
               "archive_reason LIKE 'right_to_redeem%'")
-    revived = revive_screen_fail_rows(conn, archive=not args.dry_run)
-    if revived:
-        verb = "would revive" if args.dry_run else "revived"
-        print(f"screen-fail reap retired: {verb} #{', #'.join(str(i) for i in revived)}")
-    stats = apply_rentals_hygiene(conn, archive=not args.dry_run)
     conn.close()
 
     if not stats["stale"]:

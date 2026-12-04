@@ -938,3 +938,36 @@ class TestRightToRedeem:
                                 , (pid,)).fetchone()["status"] == "active"
         assert reap_right_to_redeem(conn) == []     # nothing left to reap
         conn.close()
+
+
+class TestPipelineOrder:
+    """Revive FIRST, re-judge SECOND: resurrected rows must face the
+    rules that survive — measured 2026-12-04, the whole revived
+    screen-fail set was right-to-redeem notices and stayed active only
+    because the RTR reap ran before the revive."""
+
+    def test_revived_rtr_rows_end_archived(self, tmp_path):
+        from scraper.db import _ensure_db, insert_property
+        from scraper.backfill_rentals import run_pipeline
+        conn = _ensure_db(tmp_path / "pipe.db")
+        _, row = insert_property(
+            conn, source="ga_tax_rentals", source_listing_id="rtr-old",
+            url=None, address=None, city=None, county="Walker", state="GA",
+            zip_code=None, latitude=None, longitude=None, price_cents=0,
+            acres=None,
+            raw_source_text=TestRightToRedeem.RTR)
+        conn.execute("UPDATE properties SET status='archived',"
+                     " archive_reason='rent_screen_fail (zip 30750 fail)'"
+                     " WHERE id=?", (row["id"],))
+        conn.commit()
+        res = run_pipeline(conn)
+        assert res["revived"] == [row["id"]]
+        status, reason = conn.execute(
+            "SELECT status, archive_reason FROM properties WHERE id=?",
+            (row["id"],)).fetchone()
+        assert status == "archived"
+        assert reason.startswith("right_to_redeem")
+        # and a second run is a no-op
+        again = run_pipeline(conn)
+        assert again["revived"] == [] and again["right_to_redeem"] == []
+        conn.close()
