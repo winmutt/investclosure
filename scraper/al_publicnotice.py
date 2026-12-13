@@ -319,7 +319,7 @@ class ALPublicNoticeScraper(PublicNoticeScraper):
                 print("  [1/4] Connecting to alabamapublicnotices.com ...",
                       end=" ", flush=True)
                 page.goto(self.BASE_URL + "/", wait_until="domcontentloaded",
-                          timeout=30000)
+                          timeout=60000)
                 session_id = self._extract_session(page.url)
                 if not session_id:
                     logger.error("Could not extract AL session ID")

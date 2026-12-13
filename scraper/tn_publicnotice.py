@@ -718,7 +718,10 @@ class TNPublicNoticeScraper(PublicNoticeScraper):
 
             try:
                 print("  [1/4] Connecting to tnpublicnotice.com ...", end=" ", flush=True)
-                page.goto(self.BASE_URL + "/", wait_until="networkidle", timeout=30000)
+                # domcontentloaded: the site's long-poll traffic often keeps
+                # networkidle from settling (Dec-12-2026 run died on it).
+                page.goto(self.BASE_URL + "/", wait_until="domcontentloaded",
+                          timeout=60000)
                 session_id = self._extract_session(page.url)
                 if not session_id:
                     logger.error("Could not extract session ID")

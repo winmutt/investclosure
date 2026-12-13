@@ -416,6 +416,7 @@ class Config:
 
     # ---- proxy ----
     PROXY_URL: Optional[str]
+    IP_BACKOFF_HOURS: float   # pause after a notice-site IP block page
 
     # ---- scraper settings ----
     DELAY_RANGE: Tuple[float, float]
@@ -561,6 +562,17 @@ class Config:
         # Proxy (env overridable)
         proxy = _opt_str("INVESTCLOSURE_PROXY", "winmutt.com:8088")
         self.PROXY_URL = f"http://{proxy}" if proxy else None
+
+        # Public-notice sites (IPA network) answer their detail pages with an
+        # app-level "You are not permitted to view public notices from this
+        # computer" block once an egress IP is rate-flagged — the grid stays
+        # readable, so runs look quietly empty instead of failing (TN: 54 days
+        # of found=0 behind one block page, 2026-10-20 -> 2026-12-13, on BOTH
+        # egress IPs). On detection the run fails loudly and the scraper backs
+        # off for this many hours before the next attempt — hammering a blocked
+        # IP only renews the penalty. Env: INVESTCLOSURE_IP_BACKOFF_HOURS.
+        self.IP_BACKOFF_HOURS = _opt_float("INVESTCLOSURE_IP_BACKOFF_HOURS",
+                                           72.0)
 
         # Scraper defaults
         self.DELAY_RANGE = (1.5, 3.0)

@@ -92,6 +92,23 @@ VIEW_NOTICE_BTN = 'input[name="ctl00$ContentPlaceHolder1$PublicNoticeDetailsBody
 DOWNLOAD_LINK = 'a[id*="lnkDownload"]'
 PER_PAGE_SELECT = 'select[name*="ddlPerPage"]'
 
+# The IPA network's app-level IP block page (measured on tnpublicnotice.com
+# from 2026-10-20): served in place of every notice detail while the egress
+# IP is rate-flagged. The SEARCH grid stays readable, so a run behind this
+# page "completes" with found=0 for weeks — 54 days of quiet hid exactly that
+# before it was raised as an error (2026-12-13 audit).
+IP_BLOCK_MARKER = "not permitted to view public notices"
+
+
+class IpBlockedError(RuntimeError):
+    """The detail page answered with the site's IP block page.
+
+    Raised instead of returning ``None`` so the run FAILS visibly (and the
+    runner backs off) rather than completing with a silently empty result.
+    Not counted toward the consecutive-failure auto-disable: the block is
+    the site's decision, not a scraper defect, and must stay retryable.
+    """
+
 # --- shared PDF extraction ---------------------------------------------------
 # The machinery lives in scraper.pdftext (four modules needed it); these two
 # wrappers keep the names this module's callers and tests already import.
@@ -870,11 +887,15 @@ class PublicNoticeScraper(BaseForeclosureScraper):
         page.wait_for_timeout(3000)
 
         if not self._pass_turnstile_gate(page, site_key):
-            snippet = page.evaluate(
+            snippet = " ".join((page.evaluate(
                 "() => (document.body ? document.body.innerText : '') || ''"
-            )
+            ) or "").split())
+            if IP_BLOCK_MARKER in snippet.lower():
+                raise IpBlockedError(
+                    f"{self.SOURCE_NAME}: site IP block page on detail "
+                    f"{pk_id} — \"{snippet[:160]}\"")
             logger.warning("detail content unavailable for %s: %s", pk_id,
-                           " ".join((snippet or "").split())[:160])
+                           snippet[:160])
             return None
 
         notice_text = page.evaluate(

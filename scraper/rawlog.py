@@ -15,6 +15,7 @@ Decision vocabulary (kept in sync across scrapers):
 from __future__ import annotations
 import json
 import logging
+import os
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
@@ -23,9 +24,18 @@ logger = logging.getLogger(__name__)
 
 
 def rawlog_path(source: str, directory: Optional[Path] = None) -> Path:
-    """Path of today's JSONL log for *source* (host + container safe)."""
+    """Path of today's JSONL log for *source* (host + container safe).
+
+    ``INVESTCLOSURE_RAWLOG_DIR`` relocates the default directory — pytest
+    points it at a throwaway dir so fixture verdicts never land in the
+    runtime logs the auditors read (measured 2026-12-13: a month of
+    ``listing_id=1`` fixture rows polluted the TN diagnostics).
+    """
     day = datetime.now(timezone.utc).strftime("%Y%m%d")
-    base = directory or (Path(__file__).resolve().parent / "tmp")
+    base = (directory
+            or (Path(os.environ["INVESTCLOSURE_RAWLOG_DIR"])
+                if os.environ.get("INVESTCLOSURE_RAWLOG_DIR")
+                else Path(__file__).resolve().parent / "tmp"))
     return base / f"{source}_raw_{day}.jsonl"
 
 

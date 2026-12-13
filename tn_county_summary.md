@@ -46,7 +46,7 @@ only catches whatever the statewide feed carries):
   and Hamilton (CivicSource) remain unsourced — watched for future County
   adapters if the user wants them.
 
-## tnpublicnotice.com site-wide access (verified 2026-10-18)
+## tnpublicnotice.com site-wide access (verified 2026-10-18; status 2026-12-13)
 - Grid/search pages work from any egress, but **detail pages are
   IP-gated**: blocked IPs get the IPA page "You are not permitted to view
   public notices from this computer. Please contact IPA." (no Turnstile)
@@ -55,6 +55,21 @@ only catches whatever the statewide feed carries):
   which the in-browser solver passes. `tn_publicnotice` therefore defaults
   to `use_proxy=True`. If details start returning the "not permitted" page
   again, the proxy IP needs rotating (or contact IPA).
+- **2026-12-13: that day arrived.** The proxy IP has been block-flagged
+  since 2026-10-20 13:14 UTC (mid-run, right after a high-volume day), and
+  direct egress is still blocked — measured live, both routes get the
+  "not permitted" page on Details.aspx even for a real-user grid click,
+  while Search.aspx keeps working. Result: 54 days of `found=0` because
+  the grid (and the lookback walk + court-publication pre-filter) never
+  sees the block. The grid currently holds real trustee-sale inventory
+  (Hamilton/Knox pages dated today), so the data exists and we are blind
+  to it. Handling now in code: `_extract_notice_text` raises
+  `IpBlockedError` on the block marker; `run.py` fails the run loudly
+  (never counted toward auto-disable) and backs off
+  `config.IP_BACKOFF_HOURS` (default 72) so the IP rests between probes —
+  hammering a flagged IP is exactly what renews the flag. Recovery = new
+  proxy egress IP or IPA unblock; then any successful run clears the
+  backoff automatically.
 
 ## TNMap assessment deep-link behavior (verified 2026-09-10)
 - `https://tnmap.tn.gov/assessment/` (retitled **"TN Property Viewer"`) loads

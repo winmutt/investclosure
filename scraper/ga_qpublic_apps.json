@@ -34,12 +34,47 @@
   "search_page_id": "16058",
   "search_url": "https://qpublic.schneidercorp.com/Application.aspx?AppID=1282&LayerID=43872&PageTypeID=2&PageID=16058"
  },
+ "lumpkin": {
+  "app_id": "991",
+  "found": true,
+  "layer_id": "20168",
+  "search_page_id": "8780",
+  "search_url": "https://qpublic.schneidercorp.com/Application.aspx?AppID=991&LayerID=20168&PageTypeID=2&PageID=8780"
+ },
+ "newton": {
+  "app_id": "794",
+  "found": true,
+  "layer_id": "11825",
+  "search_page_id": "5724",
+  "search_url": "https://qpublic.schneidercorp.com/Application.aspx?AppID=794&LayerID=11825&PageTypeID=2&PageID=5724"
+ },
+ "rabun": {
+  "app_id": "674",
+  "found": true,
+  "layer_id": "11359",
+  "search_page_id": "4742",
+  "search_url": "https://qpublic.schneidercorp.com/Application.aspx?AppID=674&LayerID=11359&PageTypeID=2&PageID=4742"
+ },
+ "rockdale": {
+  "app_id": "694",
+  "found": true,
+  "layer_id": "11394",
+  "search_page_id": "4832",
+  "search_url": "https://qpublic.schneidercorp.com/Application.aspx?AppID=694&LayerID=11394&PageTypeID=2&PageID=4832"
+ },
  "troup": {
   "app_id": "633",
   "found": true,
   "layer_id": "18434",
   "search_page_id": "8220",
   "search_url": "https://qpublic.schneidercorp.com/Application.aspx?AppID=633&LayerID=18434&PageTypeID=2&PageID=8220"
+ },
+ "walker": {
+  "app_id": "695",
+  "found": true,
+  "layer_id": "11397",
+  "search_page_id": "4838",
+  "search_url": "https://qpublic.schneidercorp.com/Application.aspx?AppID=695&LayerID=11397&PageTypeID=2&PageID=4838"
  },
  "white": {
   "app_id": "982",

@@ -31,6 +31,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from scraper.db import _ensure_db, update_scrape_run, get_stats, get_new_since, archive_below_acres, insert_property, get_all_active, update_tnmap_enrichment
 from scraper.config import config, RENTAL_SOURCES
+from scraper.publicnotice_base import IpBlockedError
 try:
     from scraper.telegrams import TelegramNotifier
     _telegram = TelegramNotifier()
@@ -231,7 +232,20 @@ def run_scraper(conn: sqlite3.Connection, scraper_name: str, scraper_class,
         # Check if scraper is disabled due to failures
         if _is_scraper_disabled(scraper_name):
             logger.warning("%s DISABLED: Failed %d consecutive runs", scraper_name.upper(), _get_failure_count(scraper_name))
+            _end_logging(conn, run_id, 0, 0, 0, "skipped", "disabled_after_failures")
             return {"scraper": scraper_name, "found": 0, "new": 0, "error": "SCRAPER_DISABLED"}
+
+        # Notice-site IP block: pause the source instead of hammering a
+        # blocked egress IP — behind the block page every detail fails while
+        # the grid stays readable, so the run used to "complete" with
+        # found=0 (TN: 54 days of that). The window re-probes on its own.
+        blocked_until = _ip_block_until(scraper_name)
+        if blocked_until and time.time() < blocked_until:
+            logger.warning("%s SKIPPED: site IP block recorded, retrying in %.1f h",
+                           scraper_name.upper(), (blocked_until - time.time()) / 3600)
+            _end_logging(conn, run_id, 0, 0, 0, "skipped", "ip_blocked_backoff")
+            return {"scraper": scraper_name, "found": 0, "new": 0,
+                    "skipped": "ip_blocked"}
 
         if scraper_name == "tn_publicnotice":
             properties = scrape_with_enrichment(solve_captcha=True, enrich=True,
@@ -270,6 +284,22 @@ def run_scraper(conn: sqlite3.Connection, scraper_name: str, scraper_class,
         else:
             scraper = scraper_class()
             properties = scraper.run() if hasattr(scraper, 'run') else []
+    except IpBlockedError as e:
+        # The site blocked our egress IP. That is the site's decision, not a
+        # scraper defect: fail loudly (alert + failed run) and arm the
+        # backoff, but never feed the consecutive-failure auto-disable — a
+        # blocked source must stay retryable without manual intervention.
+        logger.error("%s IP BLOCKED: %s", scraper_name, e)
+        _note_ip_block(scraper_name)
+        _end_logging(conn, run_id, 0, 0, 0, "failed", str(e))
+        try:
+            _telegram.send_health_alert(
+                f"🚫 {scraper_name.upper()} IP BLOCKED",
+                f"{e}\nBacking off {config.IP_BACKOFF_HOURS:.0f} h before the next attempt.")
+        except Exception:
+            pass
+        return {"scraper": scraper_name, "found": 0, "new": 0,
+                "error": str(e), "ip_blocked": True}
     except Exception as e:
         logger.error("%s FAILED: %s", scraper_name, e, exc_info=True)
         _inc_failure_counter(scraper_name)
@@ -388,6 +418,7 @@ def run_scraper(conn: sqlite3.Connection, scraper_name: str, scraper_class,
             logger.error("Failed to save property: %s", e, exc_info=True)
 
     # Log scrape run completion
+    _clear_ip_block(scraper_name)  # reached the site normally — backoff over
     _end_logging(conn, run_id, len(properties), new_count, dup_count, "completed")
 
     # Auto-enrich newly-found properties with NC OneMap GIS data, plus a
@@ -590,6 +621,46 @@ def _is_scraper_disabled(scraper_name: str, max_failures: int = 3) -> bool:
     """Check if scraper is disabled due to too many failures."""
     count = _get_failure_count(scraper_name)
     return count >= max_failures
+
+
+# ---------------------------------------------------------------------------
+# Notice-site IP-block backoff
+# ---------------------------------------------------------------------------
+# The IPA public-notice sites answer Details.aspx with an app-level block
+# page once they rate-flag an egress IP, while leaving the search grid
+# readable. Details raise IpBlockedError (publicnotice_base); the runner
+# windows retries so a blocked IP is probed at most once per window instead
+# of hundreds of times per day (which is what renewed TN's block for 54 days).
+
+def _block_state_path(scraper_name: str) -> Path:
+    d = config.logs_dir / "scraper_failures" / "blocks"
+    d.mkdir(parents=True, exist_ok=True)
+    return d / f"{scraper_name}.json"
+
+
+def _note_ip_block(scraper_name: str) -> None:
+    """Record a block sighting; retries window off config.IP_BACKOFF_HOURS."""
+    _block_state_path(scraper_name).write_text(
+        json.dumps({"blocked_at": time.time()}))
+
+
+def _ip_block_until(scraper_name: str) -> Optional[float]:
+    """Epoch seconds the backoff ends at, or None when never blocked."""
+    fpath = _block_state_path(scraper_name)
+    if not fpath.exists():
+        return None
+    try:
+        blocked_at = float(json.loads(fpath.read_text()).get("blocked_at", 0))
+    except (ValueError, OSError):
+        return None
+    return blocked_at + config.IP_BACKOFF_HOURS * 3600
+
+
+def _clear_ip_block(scraper_name: str) -> None:
+    """A run that reached the site normally ends the backoff."""
+    fpath = _block_state_path(scraper_name)
+    if fpath.exists():
+        fpath.unlink()
 
 def _start_logging(
     conn: sqlite3.Connection,

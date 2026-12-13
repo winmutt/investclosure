@@ -647,6 +647,7 @@ All paths configurable via env vars — **no hardcoded paths**:
 | `INVESTCLOSURE_MAX_ACRES` | `1000.0` | Maximum acreage filter |
 | `INVESTCLOSURE_MIN_ELEVATION` | `1700.0` | Per-parcel ground-elevation filter (USGS 3DEP), feet; `0` disables |
 | `INVESTCLOSURE_RADIUS_MILES` | `180.0` | Distance filter from the origin address, statute miles; `0` disables |
+| `INVESTCLOSURE_IP_BACKOFF_HOURS` | `72.0` | Public-notice sources: pause after the site's IP block page before the next probe |
 | `INVESTCLOSURE_ORIGIN_LAT` | `33.989302009439` | Origin latitude — 1690 Little Willeo Rd, Marietta GA 30068 |
 | `INVESTCLOSURE_ORIGIN_LON` | `-84.401895017854` | Origin longitude (same address) |
 | `INVESTCLOSURE_NC_ENRICH_BACKLOG` | `25` | Older active NC rows (no acres/links) the post-run OneMap pass retries, oldest first; `0` disables |
@@ -662,6 +663,56 @@ All paths configurable via env vars — **no hardcoded paths**:
 | `NCONEMAP_TLS_STRICT` | *(unset)* | Set `1` to refuse the unverified NC OneMap fallback while their cert is expired |
 
 ## Recent Updates
+
+- **2026-12-13 (TN's 54-day silence was an IP block the grid couldn't see;
+  block pages now fail loudly + back off)**: "all of the public notice
+  scrapers are broken" — measured: they aren't. GA/NC/AL ran healthy today
+  (GA rentals even stocked **92 active rows** for the Jan-5-2027 tax sales:
+  86 Bibb + 6 Newton). The one real casualty is `tn_publicnotice`: IPA
+  block-flagged our proxy egress IP on **2026-10-20 13:14 UTC** (mid-run,
+  after a high-volume day) and direct egress was already blocked — every
+  Details.aspx answers "You are not permitted to view public notices from
+  this computer", while Search.aspx keeps working. The walk kept collecting
+  ~125 candidates/run and every detail died quietly: 125→0, twice a day,
+  **54 days** (`found=0` looked like a quiet feed; the JSONL showed only
+  grid-level publication drops). Live probes: the grid is full of real
+  trustee sales right now (Hamblen published a 12/15 sale), and the block
+  is IP-reputation, not navigation-style — a real user's grid-click gets
+  blocked too.
+  - **Detection** (`publicnotice_base.py`): `IpBlockedError` +
+    `IP_BLOCK_MARKER`; `_extract_notice_text` raises on the block page in
+    the gate-failure branch (other gate failures still return None), for
+    every publicnotice source.
+  - **Runner policy** (`run.py`): blocked runs FAIL with the block page in
+    `error_message` + Telegram alert, arm a **backoff**
+    (`config.IP_BACKOFF_HOURS`, env `INVESTCLOSURE_IP_BACKOFF_HOURS`,
+    default 72 h, state in `data/logs/scraper_failures/blocks/`); while
+    the window is active the run is marked `skipped`/`ip_blocked_backoff`
+    without touching the site — hammering a flagged IP is what renewed the
+    flag. Blocks never feed the 3-strike auto-disable (site-side, must
+    stay retryable); any completed run clears the backoff. Also closed a
+    stale-row leak: the auto-disable skip left its `scrape_runs` row
+    `running` forever — now recorded `skipped`.
+  - TN backoff armed on measurement (expires 2026-12-16 15:51 UTC); cron
+    re-probes one detail per window. **Recovery needs a fresh proxy egress
+    IP or an IPA unblock** — inventory exists and we are blind to it
+    (`tn_county_summary.md` §tnpublicnotice updated).
+  - **Homepage goto hardened**: TN used `networkidle`/30 s (the whole
+    publicnotice family failed together at 21:34 Dec-12 on site slowdowns);
+    now `domcontentloaded` + 60 s on TN/GA/AL.
+  - **Repo bug found on the way — tests wrote into the runtime JSONL
+    logs**: a month of fixture rows (`listing_id=1`, "John Doe",
+    `SID=SID`) sat in `scraper/tmp/tn_publicnotice_raw_*.jsonl` and the
+    haywood files, actively misguiding this audit. `rawlog_path` now
+    honors `INVESTCLOSURE_RAWLOG_DIR` and a new `tests/conftest.py` points
+    it at a throwaway dir; **1,026 fixture lines purged** from the runtime
+    logs. Same doctrine as the 2026-11-22 `ga_qpublic_apps.json` fix: a
+    test that writes repo runtime data is a defect.
+  - 9 new tests (`tests/test_ip_block.py`: block page raises / other gate
+    failures stay None / backoff window + expiry + corrupt state / skip
+    without touching the site / block never feeds auto-disable / success
+    clears); full suite **1,180 pass, 8 skipped**.
+
 
 - **2026-12-04 (rentals scope = the whole Atlanta radius; the screen no
   longer gates scraping)**: "lets add all counties within the radius for
