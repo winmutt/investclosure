@@ -194,10 +194,12 @@ class TestConfig:
             assert cfg.MIN_ACRES == 1.1
             assert cfg.MAX_ACRES == 1000.0
             assert cfg.MAX_PRICE == 0
-            assert cfg.PROXY_URL is not None  # defaults to winmutt
+            # Proxy OFF by decision 2026-12-14: the built-in winmutt.com:8088
+            # egress is the IP IPA block-flagged on tnpublicnotice.com.
+            assert cfg.PROXY_URL is None
             assert (2.0, 4.0) in cfg.DELAY_RANGES.values()
             assert cfg.CAPTCHA_ENABLED is True
-            assert cfg.PROXY_ENABLED is True
+            assert cfg.PROXY_ENABLED is False
 
     def test_config_custom_paths(self):
         with tempfile.TemporaryDirectory() as td:
@@ -242,8 +244,11 @@ class TestConfig:
         assert cfg.get_max_price("test") == 50000
 
     def test_should_use_proxy(self):
+        # Proxy is OFF by decision 2026-12-14 ("dont use the proxy"); the
+        # winmutt.com:8088 egress is the IP IPA block-flagged.
         cfg = Config()
-        assert cfg.should_use_proxy("any_scraper") is True
+        assert cfg.should_use_proxy("any_scraper") is False
+        assert cfg.PROXY_URL is None
 
     def test_config_env_min_acres(self):
         with patch("scraper.config.os.environ", {"INVESTCLOSURE_MIN_ACRES": "15.5"}):

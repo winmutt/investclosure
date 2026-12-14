@@ -659,10 +659,26 @@ All paths configurable via env vars — **no hardcoded paths**:
 | `INVESTCLOSURE_RENT_MAX_MEDIAN_PRICE` | `250000` | Zip screen: median sale-price ceiling (inexpensive homes) |
 | `RENTCAST_API_KEY` | *(unset)* | RentCast API key (`X-Api-Key`) — `rent_market_scan` + per-property rent AVM |
 | `RENTCAST_MONTHLY_BUDGET` | `50` | Hard cap on RentCast calls per monthly billing window (`data/rentcast_usage.json` ledger; `0` disables) — the free plan bills overage |
-| `INVESTCLOSURE_PROXY` | | Proxy `host:port` |
+| `INVESTCLOSURE_PROXY` | *(unset — proxy OFF 2026-12-14)* | Proxy `host:port`, opt-in only — the old built-in `winmutt.com:8088` is the IP IPA block-flagged |
 | `NCONEMAP_TLS_STRICT` | *(unset)* | Set `1` to refuse the unverified NC OneMap fallback while their cert is expired |
 
 ## Recent Updates
+
+- **2026-12-14 (proxy OFF everywhere — "dont use the proxy")**: the
+  winmutt.com:8088 egress is the IP IPA block-flagged, so the proxy is now
+  opt-in only: `config.PROXY_URL` defaults to **unset** (the env
+  `INVESTCLOSURE_PROXY` can name a deliberately fresh IP), `PROXY_ENABLED`
+  False, `BaseForeclosureScraper(use_proxy=...)` defaults False, and
+  `tn_publicnotice` (the last user) ships `use_proxy=False`. `.env` /
+  `.env.example` updated. Live re-probe on direct egress: TN details are
+  **still block-flagged** (host IP blocked since ~2026-10-06 — the
+  probe itself hit the new `IpBlockedError` path, confirming it works end
+  to end). Net effect: `tn_publicnotice` stays honest-on-direct — each
+  scheduled run either reads notices or fails loudly and re-arms the 72 h
+  backoff; unblocking now means resting this egress IP (backoff probes
+  every window) or asking IPA. TN Mtg inventory keeps flowing meanwhile
+  from `foreclosuretennessee` / `bellcarrington` / `brockandscott`.
+
 
 - **2026-12-13 (TN's 54-day silence was an IP block the grid couldn't see;
   block pages now fail loudly + back off)**: "all of the public notice

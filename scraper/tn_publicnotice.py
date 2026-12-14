@@ -601,7 +601,12 @@ class TNPublicNoticeScraper(PublicNoticeScraper):
         # proxy the detail page instead shows the Turnstile gate, and the
         # retried-click in-browser solver passes it live (verified
         # 2026-10-18, full trustee notice rendered + PDF link present).
-        use_proxy: bool = True,
+        # Proxy OFF by decision 2026-12-14 (user): the proxy egress IP is the
+        # one IPA block-flagged (2026-10-20), and direct egress is re-probed
+        # honestly — a block page now raises + backs off instead of rotting
+        # silently. config.PROXY_URL is also unset by default now; the env
+        # var can re-enable it per-deployment if a fresh IP ever lands.
+        use_proxy: bool = False,
         solve_captcha: bool = True,
         lookback_days: int = LOOKBACK_DAYS,
     ):

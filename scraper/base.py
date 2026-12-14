@@ -123,7 +123,10 @@ class BaseForeclosureScraper(ABC):
         self,
         search_type: str = "foreclosure",
         delay: float = 1.5,
-        use_proxy: bool = True,
+        # Proxy is opt-in (user decision 2026-12-14: "dont use the proxy").
+        # A browser fetch uses it only if a subclass passes use_proxy AND
+        # INVESTCLOSURE_PROXY names a deliberately fresh egress IP.
+        use_proxy: bool = False,
         solve_captcha: bool = True,
     ):
         self.search_type = search_type

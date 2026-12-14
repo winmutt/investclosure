@@ -559,8 +559,12 @@ class Config:
         self.RENTCAST_MONTHLY_BUDGET = _opt_int(
             "RENTCAST_MONTHLY_BUDGET", 50)
 
-        # Proxy (env overridable)
-        proxy = _opt_str("INVESTCLOSURE_PROXY", "winmutt.com:8088")
+        # Proxy — OPT-IN only (user decision 2026-12-14: "dont use the
+        # proxy"). The built-in default winmutt.com:8088 became the IP that
+        # IPA block-flagged tnpublicnotice detail pages on 2026-10-20; the
+        # mechanism stays for a deployment that points INVESTCLOSURE_PROXY
+        # at a deliberately fresh egress IP.
+        proxy = _opt_str("INVESTCLOSURE_PROXY", "")
         self.PROXY_URL = f"http://{proxy}" if proxy else None
 
         # Public-notice sites (IPA network) answer their detail pages with an
@@ -591,7 +595,10 @@ class Config:
         }
 
         self.CAPTCHA_ENABLED = True
-        self.PROXY_ENABLED = True
+        # Proxy off (user decision 2026-12-14). Nothing calls this today —
+        # the scrapers gate on `use_proxy and config.PROXY_URL` — but it
+        # must not flip a future caller back on by accident.
+        self.PROXY_ENABLED = False
 
         # Per-scraper overrides (land-listing sources keep their own
         # economics; env overrides per scraper, e.g. ZILLOW_MIN_ACRES)

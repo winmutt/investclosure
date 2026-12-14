@@ -70,6 +70,12 @@ only catches whatever the statewide feed carries):
   hammering a flagged IP is exactly what renews the flag. Recovery = new
   proxy egress IP or IPA unblock; then any successful run clears the
   backoff automatically.
+- **2026-12-14 decision: proxy is OFF** (user: "dont use the proxy") — the
+  winmutt.com:8088 egress IS the flagged one. `tn_publicnotice` now runs
+  `use_proxy=False` and `config.PROXY_URL` defaults to unset. Re-probed
+  direct the same day: still the block page, so TN detail reads stay dark
+  until this egress IP rests (backoff re-probes one detail per window) or
+  IPA unblocks it.
 
 ## TNMap assessment deep-link behavior (verified 2026-09-10)
 - `https://tnmap.tn.gov/assessment/` (retitled **"TN Property Viewer"`) loads
