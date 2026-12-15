@@ -664,6 +664,25 @@ All paths configurable via env vars — **no hardcoded paths**:
 
 ## Recent Updates
 
+- **2026-12-15 (camoufox rebuilt: 0.5.9→0.5.11, browser 158→159-beta.48 —
+  upstream renamed itself "Camoucat")**: `requirements.txt` now pins
+  `camoufox[geoip]==0.5.11` deliberately (was `>=0.4.11`, so the effective
+  version drifted with whenever the image was last built). Image rebuilt
+  (`podman-compose up --build` + recreate — plain `up` kept the old
+  container; `podman compose` itself fails in this environment, it
+  delegates to docker-compose against a socket that does not exist).
+  Smoke-verified through `scraper.base.camoufox_context`: launches, loads
+  the IPA network's ncnotices.com with a live session URL. **Rename
+  watch**: the project is now **Camoucat** — the browser cache moved to
+  `/root/.cache/camoucat/`, env names are `CAMOUCAT_*` (the old
+  `CAMOUFOX_*` are read as aliases via `camoucore.Product.getenv`), and
+  `import camoufox` emits a FutureWarning; `camoufox_context` now sets
+  BOTH env spellings of `VIRTUAL_DISPLAY_SIZE` so the 1x1x24
+  bot-signal guard (2026-09-22) survives the alias removal. Refresh
+  cadence: upstream ships several browser builds a week — treat bumps as a
+  deliberate ~monthly maintenance task, not drift.
+
+
 - **2026-12-14 (proxy OFF everywhere — "dont use the proxy")**: the
   winmutt.com:8088 egress is the IP IPA block-flagged, so the proxy is now
   opt-in only: `config.PROXY_URL` defaults to **unset** (the env

@@ -334,6 +334,10 @@ def camoufox_context(headless: str = "virtual", humanize: bool = False, **camouf
     # beat a datacenter-IP hard challenge (that needs the 2captcha fallback), but
     # it removes a gratuitous fingerprint signal and is env-overridable.
     os.environ.setdefault("CAMOUFOX_VIRTUAL_DISPLAY_SIZE", "1920x1080x24")
+    # 0.5.11 renamed the launcher to Camoucat: the live env name is
+    # CAMOUCAT_*, and camoucore.Product.getenv still honors the CAMOUFOX_*
+    # alias — set both so the 1x1x24 guard survives whenever the alias dies.
+    os.environ.setdefault("CAMOUCAT_VIRTUAL_DISPLAY_SIZE", "1920x1080x24")
     if camoufox_kwargs.get("proxy"):
         # Spoof timezone/locale/geolocation to the proxy exit so the
         # fingerprint doesn't contradict the egress IP (camoufox LeakWarning).
